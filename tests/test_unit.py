@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -141,6 +142,19 @@ class Parsing(unittest.TestCase):
         self.assertTrue(text.startswith("start") and text.endswith("end") and "bytes omitted" in text)
         self.assertLess(len(text), 1100)
         self.assertEqual(c.total, 1_000_008)
+
+    def test_no_part_of_a_test_command_fails_unnoticed(self):
+        for shell in filter(None, map(shutil.which, ("sh", "bash", "dash"))):
+            def code(command):
+                return subprocess.run([shell, "-c", envs.strict(command, "linux")], capture_output=True).returncode
+            pipes = subprocess.run([shell, "-c", "set -o pipefail"], capture_output=True).returncode == 0  # an old dash cannot
+            with self.subTest(shell=shell):
+                self.assertEqual([code("true | cat; true"), code("(exit 3); true"), code("(exit 3) | cat")], [0, 3, 3 if pipes else 0])
+        for command in ("a.exe | more", "a.exe & b.exe", "a.exe\nb.exe", 'a.exe "x\nb.exe "', 'a.exe "x" | more'):
+            with self.subTest(command=command), self.assertRaisesRegex(Error, "&&"):
+                envs.strict(command, "windows")
+        for command in ("a.exe 2>&1", 'a.exe "x | y & z"', "a.exe && b.exe || exit /b 1", "echo a ^| b", "a.exe\n"):
+            self.assertEqual(envs.strict(command, "windows"), command)
 
     def test_report_says_how_each_result_was_obtained(self):
         text = project.markdown({"project": "/x/app", "time": "now", "host": {"os": "macos", "version": "15", "arch": "arm64"}, "results": [

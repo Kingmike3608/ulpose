@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import Error, host
-from .envs import Env, prepared, remotes, resolve_image
+from .envs import Env, prepared, remotes, resolve_image, strict
 
 _VENV = ".ulpose-venv/bin/python -m"
 RECIPES = (  # language, files that identify it, files that decide its dependencies, image, setup, test
@@ -63,6 +63,7 @@ def test(project, target="linux", timeout=1800, **options):
         entry.update(execution=route["execution"], backend=route["backend"], note=route["note"])
         if not command:
             raise Error(f"do not know how to test this project on {target}: pass a command after --, or add \"{target}\": {{\"test\": ...}} to {CONFIG}")
+        run_test, run_setup = strict(command, target), strict(setup or "", target)
         root = Path(info["project"])
         image = plan.pop("image", None)
         if setup and target == "linux" and route["backend"] in ("microvm", "container"):
@@ -79,10 +80,10 @@ def test(project, target="linux", timeout=1800, **options):
             if pushed["skipped_as_secrets"]:
                 entry["skipped_as_secrets"] = pushed["skipped_as_secrets"]
             if setup:
-                r = env.run(setup, timeout=timeout)
+                r = env.run(run_setup, timeout=timeout)
                 if r["exit_code"] != 0:
                     return {**entry, "reason": f"setup failed with exit code {r['exit_code']}", "output": r["output"][-8000:]}
-            r = env.run(command, timeout=timeout)
+            r = env.run(run_test, timeout=timeout)
             entry.update({k: r[k] for k in ("exit_code", "signal", "timed_out", "out_of_memory", "seconds", "peak_mb", "cpu_seconds") if r.get(k) is not None},
                          command=command, status="passed" if r["exit_code"] == 0 else "failed", output=r["output"][-16000:])
             entry["host_memory_mb"] = env.stats().get("peak_memory_mb")
