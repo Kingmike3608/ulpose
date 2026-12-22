@@ -1,0 +1,25 @@
+# Turns OCI layers (virtiofs share "in", listed in order in /in/layers) into an ext4 root disk on /dev/vda.
+export PATH=/tools/bin:/tools/bb  # GNU tar and friends before the busybox applets
+trap '[ $? = 0 ] || echo "ULPOSE-FAIL mkimage"; sync; poweroff -f' EXIT
+set -e
+mkdir -p /lib/modules /in && mount --bind /tools/modules /lib/modules
+modprobe virtiofs && mount -t virtiofs in /in
+mount --bind /tools /.ulpose
+mke2fs -q -t ext4 -m 0 -J size=16 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard /dev/vda
+mount -t ext4 -o noatime,noinit_itable /dev/vda /new
+first=1
+while read -r layer; do
+  if [ -z "$first" ]; then
+    # Whiteouts delete files that came from lower layers.
+    tar -tzf "/in/$layer" | grep -E '(^|/)\.wh\.' | while read -r f; do
+      d=$(dirname "$f"); b=$(basename "$f")
+      if [ "$b" = .wh..wh..opq ]; then find "/new/$d" -mindepth 1 -delete; else rm -rf "/new/$d/${b#.wh.}"; fi
+    done || true
+  fi
+  first=
+  tar -xzpf "/in/$layer" -C /new --numeric-owner --xattrs --xattrs-include='*' --exclude='.wh.*'
+done < /in/layers
+mkdir -p /new/.ulpose /new/proc /new/sys /new/dev /new/run /new/tmp /new/lib/modules
+chmod 1777 /new/tmp
+umount /new
+echo ULPOSE-OK

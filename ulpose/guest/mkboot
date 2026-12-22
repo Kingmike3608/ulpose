@@ -1,0 +1,44 @@
+#!/bin/sh
+# Runs once, as PID 1 of a throwaway VM, to turn Alpine release files into our initrd and tools image.
+# apk checks package signatures against the keys in the checksum-pinned Alpine root filesystem.
+/bin/busybox mkdir -p /usr/bin /usr/sbin; /bin/busybox --install -s
+trap '[ $? = 0 ] || echo "ULPOSE-FAIL mkboot"; sync; poweroff -f' EXIT
+set -e
+mount -t devtmpfs dev /dev; mount -t proc proc /proc; mount -t sysfs sys /sys
+ln -s /usr/lib/modules /lib/modules  # the stock initramfs keeps its drivers under /usr
+modprobe virtio_blk; modprobe squashfs; mount -t squashfs -o ro /dev/vda /media; mount --bind /media/modules /lib/modules
+modprobe -a af_packet virtio_net virtiofs
+mkdir -p /out && mount -t virtiofs out /out
+ip link set eth0 up; udhcpc -i eth0 -n -q -t 20 -T 1 >/dev/null
+apk add --no-progress -q patchelf squashfs-tools
+
+# Tools image: a self-contained Alpine userland that runs inside any distribution under /.ulpose.
+T=/tools; mkdir -p $T/bin $T/bb $T/lib $T/etc /agent/etc/apk
+cp -a /etc/apk/keys /etc/apk/repositories /agent/etc/apk/
+apk add --no-progress -q --root /agent --initdb busybox-static dropbear socat tar e2fsprogs e2fsprogs-extra
+cp /agent/bin/busybox.static $T/bin/busybox
+for a in $($T/bin/busybox --list); do ln -s ../bin/busybox $T/bb/$a; done
+cp -L /agent/lib/ld-musl-*.so.1 $T/lib/
+LD=$(basename $T/lib/ld-musl-*)
+ln -s $T /.ulpose
+for b in dropbear dropbearkey socat tar mke2fs resize2fs; do
+  bin=$(cd /agent && find . -path "*bin/$b" | head -1)
+  cp -L "/agent/$bin" $T/bin/$b
+  for so in $(chroot /agent /lib/$LD --list "${bin#.}" | sed -n 's/.*=> \([^ ]*\) .*/\1/p'); do cp -L "/agent$so" $T/lib/; done
+  patchelf --set-interpreter /.ulpose/lib/$LD --set-rpath /.ulpose/lib $T/bin/$b
+done
+# Fail here, not at the first boot, if a bundled program is missing a library.
+$T/bin/tar --version >/dev/null; $T/bin/mke2fs -V 2>/dev/null; $T/bin/socat -V >/dev/null; $T/bin/dropbear -V 2>/dev/null
+cp /out/guest/boot /out/guest/off /out/guest/dhcp /out/guest/mkimage $T/; chmod 755 $T/dhcp
+cp /out/id.pub $T/etc/authorized_keys; chmod 700 $T/etc; chmod 600 $T/etc/authorized_keys
+$T/bin/dropbearkey -t ed25519 -f $T/etc/hostkey >/dev/null
+cp -a /media/modules $T/modules
+mksquashfs $T /out/tools.img -comp zstd -Xcompression-level 6 -all-root -noappend -quiet -no-progress
+
+# Initrd: static busybox plus just enough drivers to mount the two disks and answer on VSOCK.
+# crc32c_generic: ext4 looks it up by name at mount time, so it is not among ext4's listed dependencies.
+R=/initrd; mkdir -p $R/bin $R/m $R/proc $R/sys $R/dev $R/new $R/tools $R/.ulpose
+cp $T/bin/busybox $R/bin/; cp /out/guest/init $R/init; chmod 755 $R/init
+n=100; for m in virtio_blk squashfs crc32c_generic ext4 vmw_vsock_virtio_transport; do modprobe -D $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do cp "$f" "$R/m/$n-$(basename "$f")"; n=$((n+1)); done
+(cd $R && find . | cpio -o -H newc) > /out/initrd
+echo ULPOSE-OK

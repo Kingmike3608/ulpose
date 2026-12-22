@@ -1,0 +1,35 @@
+# Stage 2: PID 1 inside the environment. Prepares the kernel interfaces, starts the control channel, reaps orphans.
+export PATH=/.ulpose/bb:/.ulpose/bin
+mount -t tmpfs -o mode=755,nosuid,nodev run /run
+mkdir -p /dev/pts /dev/shm /lib/modules
+mount -t devpts -o mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs -o nosuid,nodev shm /dev/shm
+mount -t cgroup2 cgroup /sys/fs/cgroup && echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+mount --bind /.ulpose/modules /lib/modules
+hostname "$U_HOST"
+printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$U_HOST" > /etc/hosts
+ip link set lo up
+
+if [ -n "$U_ROSETTA" ]; then
+  modprobe -a virtiofs binfmt_misc
+  mkdir -p /run/rosetta && mount -t virtiofs rosetta /run/rosetta
+  mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+  # Match x86-64 ELF executables; F keeps the interpreter open so it also works in chroots and containers.
+  printf '%s' ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/run/rosetta/rosetta:OCF' > /proc/sys/fs/binfmt_misc/register
+fi
+if [ -n "$U_MOUNT" ]; then
+  modprobe virtiofs
+  mkdir -p "$U_MOUNT" && mount -t virtiofs share "$U_MOUNT"
+fi
+
+/.ulpose/bin/socat VSOCK-LISTEN:23 EXEC:"/.ulpose/bb/sh /.ulpose/off" &
+if [ -n "$U_NET" ]; then
+  touch /run/net-pending
+  { modprobe -a af_packet virtio_net; ip link set eth0 up; udhcpc -i eth0 -n -q -t 20 -T 1 -A 1 -s /.ulpose/dhcp; rm -f /run/net-pending; } >/dev/null 2>&1 &
+fi
+# Dropbear insists on an IP peer address, so it listens on loopback and socat carries VSOCK to it.
+# Without -F it returns once it is listening, so the VSOCK port only opens when logins will work.
+/.ulpose/bin/dropbear -s -k -W 1048576 -p 127.0.0.1:65022 -P /run/ulpose-ssh.pid -r /.ulpose/etc/hostkey -D /.ulpose/etc
+/.ulpose/bin/socat VSOCK-LISTEN:22,fork TCP:127.0.0.1:65022,nodelay &
+modprobe -a virtio_balloon virtio_rng &
+while :; do wait; sleep 1; done

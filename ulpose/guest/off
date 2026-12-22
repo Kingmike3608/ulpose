@@ -1,0 +1,6 @@
+# Clean power-off, triggered by the host connecting to VSOCK port 23.
+export PATH=/.ulpose/bb
+trap '' TERM HUP PIPE  # the next line also ends socat, which would take this script down before it can sync
+kill -TERM -1; sleep 0.2
+sync; mount -o remount,ro /
+poweroff -f

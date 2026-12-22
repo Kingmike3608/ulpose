@@ -1,0 +1,844 @@
+"""Environment lifecycle. A backend only starts, stops and runs a shell script; everything else is built on that."""
+import ctypes
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path, PurePosixPath
+
+from . import Error, host, images, vm
+from .vm import HOME, lock
+
+q = shlex.quote
+HOME.mkdir(mode=0o700, parents=True, exist_ok=True)  # control sockets and keys live here
+
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,24}")  # short: socket paths may not exceed 104 bytes on macOS
+IMAGE = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
+PROFILES = {  # memory cap in MB, memory available before the guest has to ask for more (0 = all of it), CPUs
+    "minimal": (256, 0, 1),
+    "standard": (2048, 512, 2),
+    "full": (4096, 1024, 4),
+}
+DEFAULT_IMAGE = {"linux": "debian:trixie-slim", "windows": "wine"}
+GUI_PACKAGES = "xvfb xdotool scrot"
+TEMPLATES = {  # images made by running a setup script on top of another image
+    "wine": {"base": "debian:trixie-slim", "arch": "x86_64", "setup": f"""
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq --no-install-recommends wine wine64 xauth fonts-liberation {GUI_PACKAGES} >/dev/null
+rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+wineboot -i; wineserver -w; wine cmd /c ver"""},
+}
+WINE_ENV = {"WINEDEBUG": "-all", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "target", ".build"}
+SECRETS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc", "*credentials*.json")
+NOT_SECRET = ("*.example", "*.sample", "*.template", "*.pub")
+PULL_LIMIT = 4 << 30  # a hostile guest could otherwise stream until the host disk is full
+
+
+def audit(op, env, **detail):
+    with open(HOME / "audit.jsonl", "a", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+        f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pid": os.getpid(), "op": op, "env": env, **detail}) + "\n")
+
+
+def remotes():
+    path = HOME / "remotes.json"
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def add_remote(name, target, target_os, arch):
+    if not NAME.fullmatch(name) or target.startswith("-"):
+        raise Error("remote names use a-z, 0-9 and dashes, and the target must be user@host")
+    rest = [r for r in remotes() if r["name"] != name]
+    (HOME / "remotes.json").write_text(json.dumps([*rest, {"name": name, "target": target, "os": target_os, "arch": arch}], indent=1))
+
+
+class Env:
+    """One environment. Use Env.create() or Env.get(); as a context manager a temporary one destroys itself."""
+    tar = "tar"
+    scratch = "/tmp"
+
+    def __init__(self, meta):
+        self.meta, self.name, self.dir = meta, meta["name"], HOME / "envs" / meta["name"]
+
+    # ---- finding and creating -------------------------------------------------------------------------------
+
+    @staticmethod
+    def create(os="linux", arch=None, image=None, profile="standard", net=True, name=None, mount=None, temp=False,
+               idle=900, backend=None, real=False, disk_gb=None, nested=False):
+        collect_garbage()
+        h = host.detect()
+        arch = arch or host.default_arch(h, os)
+        route = host.select(h, os, arch, remotes(), backend, real)
+        if profile not in PROFILES:
+            raise Error(f"unknown profile {profile!r}; choose from {', '.join(PROFILES)}")
+        name = name or f"{os}-{secrets.token_hex(3)}"
+        if not NAME.fullmatch(name):
+            raise Error("environment names use a-z, 0-9 and dashes, at most 25 characters")
+        env = BACKENDS[route["backend"].split(":")[0]]({
+            "name": name, "os": os, "arch": arch, "image": image or DEFAULT_IMAGE.get(os), "profile": profile, "net": net,
+            "temp": temp, "idle": idle, "backend": route["backend"], "execution": route["execution"], "note": route["note"],
+            "workdir": "/work", "created": time.time()})
+        try:
+            env.dir.mkdir(parents=True)
+        except FileExistsError:
+            raise Error(f"environment {name} already exists") from None
+        try:
+            env._create(h, mount=mount, disk_gb=disk_gb, nested=nested)
+            (env.dir / "env.json").write_text(json.dumps(env.meta, indent=1))
+        except BaseException:
+            shutil.rmtree(env.dir, ignore_errors=True)
+            raise
+        audit("create", name, **{k: env.meta[k] for k in ("os", "arch", "image", "backend", "net")}, mount=mount)
+        return env
+
+    @staticmethod
+    def get(name):
+        path = HOME / "envs" / name / "env.json"
+        if not NAME.fullmatch(name) or not path.exists():
+            raise Error(f"no environment named {name!r}; `ulpose list` shows the existing ones")
+        meta = json.loads(path.read_text())
+        return BACKENDS[meta["backend"].split(":")[0]](meta)
+
+    @staticmethod
+    def list():
+        return [Env.get(p.parent.name) for p in sorted((HOME / "envs").glob("*/env.json"))]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.meta["temp"]:
+            self.destroy()
+
+    # ---- provided by each backend ---------------------------------------------------------------------------
+
+    def _create(self, h, mount, disk_gb, nested):
+        raise NotImplementedError
+
+    def argv(self, script, tty=False):
+        """Host command line that runs a shell script inside the environment."""
+        raise NotImplementedError
+
+    def state(self):
+        return "running"
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def suspend(self):
+        raise Error(f"{self.meta['backend']} environments cannot be suspended; use stop")
+
+    def snapshot(self, image):
+        raise Error(f"{self.meta['backend']} environments cannot be saved as images")
+
+    def forward(self, port, local=None):
+        raise Error(f"port forwarding is not available for {self.meta['backend']} environments")
+
+    def stats(self):
+        return {}
+
+    def logs(self):
+        return ""
+
+    def _destroy(self):
+        pass
+
+    def _kill(self, run_id):
+        """Kills what a run started inside the environment, after a timeout."""
+
+    def _measure(self, run_id):
+        return {}
+
+    def _prologue(self, run_id):
+        return ""
+
+    # ---- running commands -----------------------------------------------------------------------------------
+
+    def _script(self, command, cwd, env, run_id):
+        """The shell script that runs one command. It outlives the command, so a crash is reported as 128 + signal."""
+        if self.meta["os"] == "windows":
+            env = {**WINE_ENV, **(env or {})}
+            command = "wine cmd /c " + q(command)
+        lines = [self._prologue(run_id), *(f"export {k}={q(v)}" for k, v in (env or {}).items()),
+                 f"cd {q(cwd or self.meta['workdir'])} || exit 1",
+                 "S=sh; command -v bash >/dev/null 2>&1 && S=bash",
+                 f"$S -c {q(command)}; exit $?"]
+        return "\n".join(x for x in lines if x)
+
+    def _launch(self, command, cwd, env, run_id, tty=False):
+        """argv for one command. Long scripts, and any with caller-supplied variables, travel over stdin instead:
+        SSH servers cap the command length, and process arguments are visible to other users of the host."""
+        if env and any(not re.fullmatch(r"[A-Za-z_]\w*", k) for k in env):
+            raise Error("invalid environment variable name")
+        script = self._script(command, cwd, env, run_id)
+        if not env and len(script) < 8000:
+            return self.argv(script, tty)
+        path = f"{self.scratch}/.ulpose-{run_id}"
+        up = subprocess.run(self.argv(f"umask 077; cat > {path}"), input=f'rm -f "$0"\n{script}\n'.encode(), capture_output=True)
+        if up.returncode:
+            raise Error(f"cannot reach {self.name}: {up.stderr.decode(errors='replace').strip()}")
+        return self.argv(f"sh {path}", tty)
+
+    def call(self, command, cwd=None, env=None, tty=False):
+        """Runs a command attached to this terminal and returns its exit code."""
+        self.start()
+        audit("exec", self.name, command=command)
+        return subprocess.call(self._launch(command, cwd, env, secrets.token_hex(4), tty))
+
+    def run(self, command, cwd=None, env=None, timeout=600, limit=64_000):
+        """Runs a command to completion and reports what happened, including how it was executed."""
+        self.start()
+        audit("exec", self.name, command=command, variables=sorted(env or ()))
+        run_id = secrets.token_hex(4)
+        argv = self._launch(command, cwd, env, run_id)
+        began = time.monotonic()
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        out = _Capture(p.stdout, limit)
+        timed_out = False
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            if p.poll() is None:  # timed out, or the caller was interrupted
+                self._kill(run_id)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass  # already gone; macOS answers EPERM for a group whose processes have all exited
+                p.wait()
+        seconds = time.monotonic() - began
+        code = p.returncode
+        if code == 255 and not timed_out and self.state() != "running":
+            raise Error(f"{self.name} stopped while the command was running\n{self.logs()[-2000:]}")
+        if code < 0:
+            code = 128 - code  # killed locally (native backend): report it the way a shell would
+        try:
+            sig = signal.Signals(code - 128).name if code > 128 and not timed_out else None
+        except ValueError:
+            sig = None
+        return {"env": self.name, "os": self.meta["os"], "arch": self.meta["arch"], "execution": self.meta["execution"], "note": self.meta["note"],
+                "exit_code": None if timed_out else code, "signal": sig, "timed_out": timed_out, "seconds": round(seconds, 3),
+                **self._measure(run_id), "output": out.text(), "output_bytes": out.total}
+
+    def spawn(self, command, cwd=None, env=None):
+        """Starts a long-running command in the background; returns its log path inside the environment."""
+        if self.meta["os"] == "windows":
+            raise Error("background commands are not available for Windows targets; use `start` inside the command")
+        log = f"{self.scratch}/ulpose-{secrets.token_hex(3)}.log"
+        r = self.run(f"nohup sh -c {q(command)} > {log} 2>&1 < /dev/null & echo $!", cwd, env, timeout=30)
+        if r["exit_code"]:
+            raise Error(r["output"])
+        return {"pid": int(r["output"].split()[-1]), "log": log}
+
+    # ---- files ----------------------------------------------------------------------------------------------
+
+    def push(self, src, dst=None, include_secrets=False):
+        """Copies a file or project in, replacing what an earlier push of the same project left behind."""
+        src = Path(src).resolve()
+        if not src.exists():
+            raise Error(f"{src} does not exist")
+        self.start()
+        dst = dst or self.meta["workdir"]
+        files, skipped = (project_files(src, include_secrets) if src.is_dir() else ([src.name], []))
+        base = src if src.is_dir() else src.parent
+        # The manifest lets the next push delete files that have since been removed from the project.
+        manifest = "".join(f"{f}\n" for f in files).encode()
+        script = f"""mkdir -p {q(dst)} && cd {q(dst)} || exit 1
+rm -f .ulpose-old; [ -f .ulpose-files ] && mv .ulpose-files .ulpose-old
+{self.tar} -xf - || exit 1
+if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq -u | while IFS= read -r f; do rm -f -- "$f"; done; rm -f .ulpose-old; fi"""
+        p = subprocess.Popen(self.argv(script), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        size = 0
+        try:
+            with tarfile.open(fileobj=p.stdin, mode="w|") as t:
+                for f in files:
+                    info = t.gettarinfo(base / f, f)
+                    if info is None or not (info.isreg() or info.issym() or info.isdir() or info.islnk()):
+                        continue  # sockets and devices
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = "root"
+                    if info.islnk():
+                        info.type, info.linkname, info.size = tarfile.REGTYPE, "", (base / f).stat().st_size
+                    if info.isreg():
+                        size += info.size
+                        with open(base / f, "rb") as fh:
+                            t.addfile(info, fh)
+                    else:
+                        t.addfile(info)
+                if src.is_dir():
+                    info = tarfile.TarInfo(".ulpose-files")
+                    info.size = len(manifest)
+                    t.addfile(info, io.BytesIO(manifest))
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        err = p.stderr.read().decode(errors="replace").strip()
+        if p.wait():
+            raise Error(f"copying to {self.name} failed: {err}")
+        audit("push", self.name, src=str(src), dst=dst, files=len(files), skipped=skipped)
+        return {"files": len(files), "bytes": size, "to": dst, "skipped_as_secrets": skipped}
+
+    def pull(self, src, dst):
+        """Copies a file or directory out. The archive comes from the guest, so it is treated as hostile."""
+        self.start()
+        src = PurePosixPath(self.meta["workdir"]) / src
+        dst = Path(dst).resolve()
+        dst.mkdir(parents=True, exist_ok=True)
+        p = subprocess.Popen(self.argv(f"cd {q(str(src.parent))} && {self.tar} -cf - {q('./' + src.name)}"),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        total = 0
+
+        def guard(member, path):
+            nonlocal total
+            total += member.size
+            if total > PULL_LIMIT:
+                raise Error(f"refusing to copy more than {PULL_LIMIT >> 30} GB out of {self.name}")
+            return tarfile.data_filter(member, path)  # rejects absolute paths, .. and links that leave dst
+
+        try:
+            with tarfile.open(fileobj=p.stdout, mode="r|") as t:
+                t.extractall(dst, filter=guard)
+        except tarfile.FilterError as e:
+            raise Error(f"unsafe file in the archive from {self.name}: {e}") from None
+        except tarfile.ReadError:
+            raise Error(f"cannot copy {src} from {self.name}: {p.stderr.read().decode(errors='replace').strip()}") from None
+        finally:
+            p.kill()
+            p.wait()
+        audit("pull", self.name, src=str(src), dst=str(dst), bytes=total)
+        return {"bytes": total, "to": str(dst / src.name)}
+
+    # ---- graphics -------------------------------------------------------------------------------------------
+
+    def _posix(self, script, timeout=300):
+        """Runs a setup script in the guest's own shell, even when the target OS is Windows under Wine."""
+        self.start()
+        return subprocess.run(self.argv(script), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+
+    def display(self, size="1280x800"):
+        """Starts a virtual display if there is none yet; programs started afterwards draw on it."""
+        if self.meta["backend"] not in ("microvm", "container"):
+            raise Error("virtual displays exist only for microVM and container environments")
+        if not re.fullmatch(r"\d{3,4}x\d{3,4}", size):
+            raise Error("display size must look like 1280x800")
+        r = self._posix(f"""[ -S /tmp/.X11-unix/X0 ] && exit 0
+{self._prologue('gui')}
+if ! command -v Xvfb >/dev/null || ! command -v scrot >/dev/null || ! command -v xdotool >/dev/null; then
+  if command -v apt-get >/dev/null; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends {GUI_PACKAGES} fonts-liberation
+  elif command -v apk >/dev/null; then apk add -q {GUI_PACKAGES} font-liberation
+  else echo "install Xvfb, xdotool and scrot in this image first"; exit 1; fi || exit 1
+fi >&2
+nohup Xvfb :0 -screen 0 {size}x24 -nolisten tcp >/tmp/xvfb.log 2>&1 </dev/null &
+i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp/xvfb.log >&2 && exit 1; sleep 0.05; done""")
+        if r.returncode:
+            raise Error(f"cannot start a display in {self.name}: {(r.stderr + r.stdout).decode(errors='replace')[-1500:]}")
+
+    def screenshot(self):
+        """PNG bytes of the virtual display."""
+        self.display()
+        r = self._posix("export DISPLAY=:0; f=$(mktemp -d)/s.png; scrot $f && cat $f; rm -f $f", 30)
+        if not r.stdout.startswith(b"\x89PNG"):
+            raise Error(f"screenshot failed: {r.stderr.decode(errors='replace')[-500:]}")
+        audit("screenshot", self.name)
+        return r.stdout
+
+    def input(self, *actions):
+        """Sends input through xdotool, e.g. input("mousemove", "100", "200", "click", "1") or input("type", "hello")."""
+        self.display()
+        r = self._posix("DISPLAY=:0 xdotool " + shlex.join(actions), 60)
+        audit("input", self.name, action=actions[0] if actions else "")
+        if r.returncode:
+            raise Error(f"input failed: {r.stderr.decode(errors='replace')[-500:]}")
+
+    # ---- the end --------------------------------------------------------------------------------------------
+
+    def destroy(self):
+        self._destroy()
+        shutil.rmtree(self.dir)
+        audit("destroy", self.name)
+
+
+class _Capture:
+    """Drains a pipe in the background, keeping only its beginning and end so guest output cannot exhaust host memory."""
+
+    def __init__(self, stream, limit):
+        self.head, self.tail, self.total = b"", b"", 0
+        self.head_max, self.tail_max = limit // 4, limit - limit // 4
+        self.thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+        self.thread.start()
+
+    def _drain(self, stream):
+        while chunk := stream.read1(65536):
+            self.total += len(chunk)
+            room = self.head_max - len(self.head)
+            self.head += chunk[:max(room, 0)]
+            self.tail = (self.tail + chunk[max(room, 0):])[-self.tail_max:]
+
+    def text(self):
+        self.thread.join(5)  # a background process may keep the pipe open; do not wait for it
+        lost = self.total - len(self.head) - len(self.tail)
+        gap = f"\n[... {lost} bytes omitted ...]\n".encode() if lost else b""
+        return (self.head + gap + self.tail).decode(errors="replace")
+
+
+def project_files(root, include_secrets=False):
+    """(files to copy, files held back as likely secrets), relative to root. Follows .gitignore where there is one."""
+    listed = subprocess.run(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True)
+    files = sorted({f for f in listed.stdout.decode(errors="surrogateescape").split("\0") if f}) if listed.returncode == 0 else []
+    if not files:  # not a repository, or a build output directory that the repository ignores
+        for d, dirs, names in os.walk(root):
+            links = [x for x in dirs if os.path.islink(os.path.join(d, x))]
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and x not in links)
+            files += [os.path.relpath(os.path.join(d, n), root) for n in sorted(names) + links]
+    files = [f for f in files if os.path.lexists(root / f) and "\n" not in f and not f.startswith(".ulpose-")]
+    held = [] if include_secrets else [f for f in files if _secret(os.path.basename(f))]
+    return [f for f in files if f not in set(held)], held
+
+
+def _secret(name):
+    return any(fnmatch.fnmatch(name, p) for p in SECRETS) and not any(fnmatch.fnmatch(name, p) for p in NOT_SECRET)
+
+
+def collect_garbage():
+    """Removes temporary environments whose owner died before destroying them."""
+    for env in Env.list():
+        if env.meta["temp"] and time.time() - env.meta["created"] > 300 and env.state() == "stopped":
+            env.destroy()
+
+
+def prepared(label, base, arch, setup, project=None, profile="full"):
+    """Name of an image with `setup` already applied to `base`: built once, then reused as a dependency cache."""
+    if images.path(label).with_suffix(".json").exists():
+        return label
+    with lock(f"image-{label}"):
+        if images.path(label).with_suffix(".json").exists():
+            return label
+        with Env.create(os="linux", arch=arch, image=base, profile=profile, temp=True) as env:
+            if project:
+                env.push(project)
+            r = env.run(setup, timeout=1800)
+            if r["exit_code"] != 0:
+                raise Error(f"setup failed ({'timed out' if r['timed_out'] else 'exit ' + str(r['exit_code'])}):\n{r['output'][-4000:]}")
+            env.snapshot(label, setup=setup.strip())
+    return label
+
+
+def resolve_image(ref, arch):
+    """Turns a template name into its prepared image; leaves other references alone."""
+    t = TEMPLATES.get(ref)
+    if not t:
+        return ref
+    if t["arch"] and t["arch"] != arch:
+        raise Error(f"image {ref} exists only for {t['arch']}")
+    key = hashlib.sha256(json.dumps(t).encode()).hexdigest()[:8]
+    return prepared(f"{ref}-{arch.replace('_', '-')}-{key}", t["base"], arch, t["setup"])
+
+
+# ---- microVM on Apple's Virtualization framework ------------------------------------------------------------
+
+
+class MicroVM(Env):
+    tar = "/.ulpose/bin/tar"
+    scratch = "/run"  # tmpfs, so scripts holding secrets never reach the disk image
+
+    def _create(self, h, mount, disk_gb, nested):
+        m = self.meta
+        boot = images.boot_assets()
+        image = images.ensure(resolve_image(m["image"], m["arch"]), m["arch"])
+        info = images.info(image)
+        m.update(image=image, digest=info.get("digest"), image_env=info["env"])
+        disk = self.dir / "disk.img"
+        images.clone(images.path(image), disk)
+        if disk_gb and disk_gb << 30 != disk.stat().st_size:
+            if disk_gb << 30 < disk.stat().st_size:
+                raise Error(f"the disk limit cannot be below {disk.stat().st_size >> 30} GB for image {image}")
+            os.truncate(disk, disk_gb << 30)
+            m["grow"] = True
+        cap, floor, cpus = PROFILES[m["profile"]]
+        cap = min(cap, int(h["memory_gb"] * 1024) // 2)
+        guest = {"U_HOST": self.name}
+        shares = []
+        if m["net"]:
+            guest["U_NET"] = 1
+        if m["arch"] == "x86_64":
+            guest["U_ROSETTA"] = 1
+        if mount:
+            path, _, mode = mount.partition(":")
+            if mode not in ("", "ro", "rw") or not Path(path).is_dir():
+                raise Error("mount must be an existing directory, optionally followed by :rw")
+            shares, guest["U_MOUNT"] = [("share", Path(path).resolve(), mode != "rw")], m["workdir"]
+        vm.configure(self.dir, kernel=boot / "Image", initrd=boot / "initrd", disks=[(disk, False), (boot / "tools.img", True)],
+                     cpus=min(cpus, h["cpus"]), memory_mb=cap, balloon_mb=min(floor, cap), guest_env=guest, shares=shares, net=m["net"],
+                     rosetta=m["arch"] == "x86_64", nested=nested, idle=m["idle"], discard_on_idle=m["temp"])
+
+    def _control(self, command):
+        """One request to the helper process; None when it is not running."""
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(60)
+                s.connect(str(self.dir / "ctl.sock"))
+                s.sendall(command.encode())
+                reply = b""
+                while chunk := s.recv(4096):
+                    reply += chunk
+            return json.loads(reply) if reply else {}
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+            return None
+
+    def state(self):
+        if self._control("status") is not None:
+            return "running"
+        return "suspended" if (self.dir / "state.vzsave").exists() else "stopped"
+
+    def argv(self, script, tty=False):
+        return ["ssh", "-F", "/dev/null", "-i", str(HOME / "id_ed25519"), *(["-t"] if tty else []),
+                # The private Unix socket already proves which guest this is, so host keys add nothing here.
+                "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+                "-o", "ControlMaster=auto", "-o", f"ControlPath={self.dir}/cm", "-o", "ControlPersist=60",
+                "-o", f"ProxyCommand=nc -U {q(str(self.dir / 'ssh.sock'))}", f"root@{self.name}", script]
+
+    def start(self):
+        if self.state() == "running":
+            return
+        with lock(f"env-{self.name}"):
+            if self.state() == "running":
+                return
+            resuming = (self.dir / "state.vzsave").exists()
+            if not self._boot():
+                # A saved state can become unusable, for example after a macOS update. The disk is still good.
+                if not (resuming and self._boot()):
+                    raise Error(f"{self.name} did not start:\n{self.logs()[-3000:]}")
+            if self.meta.pop("grow", None):
+                self._posix("/.ulpose/bin/resize2fs /dev/vda")
+                (self.dir / "env.json").write_text(json.dumps(self.meta, indent=1))
+        audit("start", self.name, resumed=resuming)
+
+    def _boot(self):
+        for s in ("ssh.sock", "ctl.sock", "cm"):
+            (self.dir / s).unlink(missing_ok=True)
+        p = vm.spawn(self.dir)
+        while not (self.dir / "ctl.sock").exists():
+            if p.poll() is not None:
+                return False
+            time.sleep(0.002)
+        # The helper holds this connection until the guest answers. Setting the clock matters after a resume.
+        r = subprocess.run(self.argv(f"/.ulpose/bb/date -s @{int(time.time())} >/dev/null; mkdir -p {q(self.meta['workdir'])}"),
+                           stdin=subprocess.DEVNULL, capture_output=True)
+        return r.returncode == 0
+
+    def _wait_stopped(self, seconds):
+        end = time.monotonic() + seconds
+        while self._control("status") is not None:
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def stop(self):
+        """Clean shutdown: files stay, processes do not, and all memory goes back to the host."""
+        if self._control("shutdown") is not None and not self._wait_stopped(8):
+            self._control("kill")
+        (self.dir / "state.vzsave").unlink(missing_ok=True)
+        audit("stop", self.name)
+
+    def suspend(self):
+        """Saves memory and processes to disk. Resuming needs the full memory cap, unlike a fresh start."""
+        r = self._control("suspend")
+        if r is None:
+            raise Error(f"{self.name} is not running")
+        if r.get("error"):
+            raise Error(f"cannot suspend {self.name}: {r['error']}")
+        self._wait_stopped(5)
+        audit("suspend", self.name)
+
+    def _destroy(self):
+        self._control("kill")
+        self._wait_stopped(5)
+
+    def snapshot(self, image, setup=None):
+        """Saves the disk as an image for new environments. Works while running: ext4 recovers from its journal."""
+        if not IMAGE.fullmatch(image) or images.path(image).exists():
+            raise Error(f"cannot save as {image!r}: the name is invalid or already taken")
+        if self.state() == "running":
+            self._posix("sync")
+        images.save(image, self.dir / "disk.img", {"ref": self.meta["image"], "digest": self.meta.get("digest"), "arch": self.meta["arch"],
+                                                   "env": self.meta["image_env"], "parent": self.meta["image"], "setup": setup})
+        audit("snapshot", self.name, image=image)
+
+    def forward(self, port, local=None):
+        self.start()
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", int(local or port)))
+            except OSError as e:
+                raise Error(f"local port {local or port} is not available: {e.strerror}") from None
+        argv = self.argv("")[:-1]
+        argv[1:1] = ["-N", "-S", "none", "-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{int(local or port)}:127.0.0.1:{int(port)}"]
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            with socket.socket() as s:
+                if s.connect_ex(("127.0.0.1", int(local or port))) == 0:
+                    audit("forward", self.name, port=port, local=local or port)
+                    return f"127.0.0.1:{local or port}"
+            time.sleep(0.02)
+        raise Error("the tunnel did not come up")
+
+    def logs(self):
+        text = "".join((self.dir / f).read_text(errors="replace") for f in ("vmm.log", "console.log") if (self.dir / f).exists())
+        if self.state() == "running":
+            text += self._posix("dmesg | tail -40").stdout.decode(errors="replace")
+        return text
+
+    def _prologue(self, run_id):
+        lines = [f"C=/sys/fs/cgroup/run-{run_id}; /.ulpose/bb/mkdir -p $C && echo $$ > $C/cgroup.procs"]
+        if self.meta["net"]:
+            lines.append("while [ -e /run/net-pending ]; do /.ulpose/bb/sleep 0.02; done")
+        lines += ["[ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0", *(f"export {k}={q(v)}" for k, _, v in (e.partition("=") for e in self.meta["image_env"]))]
+        return "\n".join(lines)
+
+    def _kill(self, run_id):
+        self._posix(f"echo 1 > /sys/fs/cgroup/run-{run_id}/cgroup.kill", 10)
+
+    def _measure(self, run_id):
+        """Peak memory and CPU of everything the command started, from its cgroup."""
+        r = self._posix(f"PATH=/.ulpose/bb; cd /sys/fs/cgroup/run-{run_id} && cat memory.peak && sed -n 's/^usage_usec //p' cpu.stat; cd /; rmdir /sys/fs/cgroup/run-{run_id} 2>/dev/null", 10)
+        try:
+            peak, cpu = r.stdout.split()
+            return {"peak_mb": round(int(peak) / 2**20, 1), "cpu_seconds": round(int(cpu) / 1e6, 3)}
+        except ValueError:
+            return {}
+
+    def stats(self):
+        """What the environment costs this Mac: the VM process, its helper, and disk blocks not shared with the image."""
+        out = {"disk_mb": round(_private_bytes(self.dir / "disk.img") / 2**20, 1)}
+        if self.state() == "running":
+            pids = subprocess.run(["lsof", "-t", self.dir / "disk.img"], capture_output=True, text=True).stdout.split()
+            pids += subprocess.run(["lsof", "-t", self.dir / "ctl.sock"], capture_output=True, text=True).stdout.split()
+            use = [u for u in map(_process_usage, {int(p) for p in pids}) if u]
+            out.update(memory_mb=round(sum(u[0] for u in use) / 2**20, 1), peak_memory_mb=round(sum(u[1] for u in use) / 2**20, 1),
+                       cpu_seconds=round(sum(u[2] for u in use), 2))
+        return out
+
+
+def _process_usage(pid):
+    """(physical footprint, lifetime peak, CPU seconds) of a process, or None: macOS proc_pid_rusage, version 4."""
+    libc = ctypes.CDLL(None)
+    buf, base = (ctypes.c_uint64 * 64)(), (ctypes.c_uint32 * 2)()
+    if libc.proc_pid_rusage(pid, 4, buf):
+        return None
+    libc.mach_timebase_info(base)
+    return buf[9], buf[30], (buf[2] + buf[3]) * base[0] / base[1] / 1e9
+
+
+def _private_bytes(path):
+    """Bytes used by this file alone, not counting blocks shared with other APFS clones (ATTR_CMNEXT_PRIVATESIZE)."""
+    attrs = (ctypes.c_uint32 * 6)(5, 0, 0, 0, 0, 8)
+    buf = (ctypes.c_uint32 * 4)()
+    if ctypes.CDLL(None).getattrlist(os.fsencode(path), attrs, buf, 16, 0x20):
+        return Path(path).stat().st_blocks * 512
+    return buf[1] | buf[2] << 32
+
+
+# ---- containers, for Linux hosts ----------------------------------------------------------------------------
+
+
+class Container(Env):
+    def _create(self, h, mount, disk_gb, nested):
+        m = self.meta
+        m["cli"] = h["container_cli"]
+        ref = resolve_image(m["image"], m["arch"])
+        saved = images.path(ref).with_suffix(".json")
+        if saved.exists():
+            ref = images.info(ref)["container"]
+        else:
+            reg = images.Registry(ref)  # Podman wants fully qualified names
+            ref = f"{'docker.io' if reg.host == 'registry-1.docker.io' else reg.host}/{reg.repo}" + ("@" if reg.want.startswith("sha256:") else ":") + reg.want
+        m["container"] = f"ulpose-{self.name}"
+        cap, _, cpus = PROFILES[m["profile"]]
+        args = ["--name", m["container"], "--hostname", self.name, "--init", "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
+                "--pids-limit", "4096", "--security-opt", "no-new-privileges", "--workdir", m["workdir"],
+                "--platform", "linux/" + {"arm64": "arm64", "x86_64": "amd64"}[m["arch"]]]
+        if not m["net"]:
+            args += ["--network", "none"]
+        if mount:
+            path, _, mode = mount.partition(":")
+            args += ["--volume", f"{Path(path).resolve()}:{m['workdir']}:{'rw' if mode == 'rw' else 'ro'}"]
+        self._cli("run", "--detach", *args, ref, "sleep", "infinity")
+
+    def _cli(self, *args):
+        r = subprocess.run([self.meta["cli"], *args], capture_output=True, text=True)
+        if r.returncode:
+            raise Error(f"{self.meta['cli']} {args[0]} failed: {r.stderr.strip()[-2000:]}")
+        return r.stdout.strip()
+
+    def argv(self, script, tty=False):
+        return [self.meta["cli"], "exec", "-i", *(["-t"] if tty else []), self.meta["container"], "sh", "-c", script]
+
+    def state(self):
+        return "running" if self._cli("inspect", "--format", "{{.State.Running}}", self.meta["container"]) == "true" else "stopped"
+
+    def start(self):
+        if self.state() != "running":
+            self._cli("start", self.meta["container"])
+
+    def stop(self):
+        self._cli("stop", "--time", "2", self.meta["container"])
+        audit("stop", self.name)
+
+    def _destroy(self):
+        subprocess.run([self.meta["cli"], "rm", "--force", "--volumes", self.meta["container"]], capture_output=True)
+
+    def _prologue(self, run_id):
+        return "[ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0"
+
+    def _kill(self, run_id):
+        # A container's cgroup is read-only from inside, so the only complete kill is stopping it; files survive.
+        self._cli("kill", self.meta["container"])
+
+    def snapshot(self, image, setup=None):
+        if images.path(image).with_suffix(".json").exists():
+            raise Error(f"image {image} already exists")
+        ref = f"localhost/ulpose/{image}"
+        self._cli("commit", self.meta["container"], ref)
+        path = images.path(image).with_suffix(".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"name": image, "container": ref, "arch": self.meta["arch"], "env": [], "parent": self.meta["image"], "setup": setup}))
+        audit("snapshot", self.name, image=image)
+
+    def forward(self, port, local=None):
+        ip = self._cli("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", self.meta["container"])
+        if not ip:
+            raise Error("this container has no reachable address; rootless Podman and --net none do not provide one")
+        return f"{ip}:{port}"
+
+    def logs(self):
+        return self._cli("logs", self.meta["container"])
+
+    def stats(self):
+        if self.state() != "running":
+            return {}
+        pid = self._cli("inspect", "--format", "{{.State.Pid}}", self.meta["container"])
+        group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[-1]
+        base = next((d for d in (Path("/sys/fs/cgroup" + group), Path("/sys/fs/cgroup" + group).parent) if (d / "memory.current").exists()), None)
+        if not base:
+            return {}
+        return {"memory_mb": round(int((base / "memory.current").read_text()) / 2**20, 1), "peak_memory_mb": round(int((base / "memory.peak").read_text()) / 2**20, 1)}
+
+
+# ---- macOS on macOS, confined by the system sandbox ---------------------------------------------------------
+
+
+class Native(Env):
+    """Runs on this Mac itself: writes stay inside the environment, and the user's home folder is unreadable."""
+
+    def _create(self, h, mount, disk_gb, nested):
+        if mount or nested:
+            raise Error("native macOS environments copy files in; they have no mounts and no nested virtualization")
+        real = self.dir.resolve()
+        self.meta["workdir"] = str(real / "work")
+        for d in ("work", "home", "tmp"):
+            (real / d).mkdir()
+        self.meta["path"] = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        home = Path.home().resolve()
+        tools = [Path(p).resolve() for p in self.meta["path"].split(":") if p and Path(p).resolve().is_relative_to(home) and Path(p).resolve() != home]
+        tools += [p.parent / "lib" for p in tools if p.name == "bin" and (p.parent / "lib").is_dir()]
+        quote = json.dumps  # sandbox profiles use the same string escapes
+        (self.dir / "profile.sb").write_text("\n".join([
+            "(version 1)", "(deny default)", '(import "system.sb")',
+            "(allow process-fork)", "(allow process-exec*)", "(allow signal (target same-sandbox))", "(allow process-info* (target same-sandbox))",
+            "(allow sysctl-read)", "(allow file-ioctl)", "(allow pseudo-tty)", "(allow ipc-posix-sem ipc-posix-shm)",
+            "(allow file-read*)", f"(deny file-read* (subpath {quote(str(home))}))", "(allow file-read-metadata)",
+            *(f"(allow file-read* (subpath {quote(str(p))}))" for p in tools),
+            f'(allow file-read* file-write* (subpath {quote(str(real))}))', f'(deny file-write* (literal {quote(str(real / "profile.sb"))}) (literal {quote(str(real / "env.json"))}))',
+            '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))',
+            *(["(system-network)", "(allow network*)"] if self.meta["net"] else [])]) + "\n")
+
+    def argv(self, script, tty=False):
+        d = str(self.dir.resolve())
+        return ["/usr/bin/sandbox-exec", "-f", f"{d}/profile.sb", *(["/usr/bin/arch", "-x86_64"] if self.meta["arch"] == "x86_64" else []),
+                "/usr/bin/env", "-i", "-C", f"{d}/work", f"HOME={d}/home", f"TMPDIR={d}/tmp", f"PATH={self.meta['path']}", "LANG=en_US.UTF-8", f"TERM={os.environ.get('TERM', 'dumb')}",
+                "/bin/sh", "-c", script]
+
+    @property
+    def scratch(self):
+        return str(self.dir.resolve() / "tmp")
+
+    def forward(self, port, local=None):
+        return f"127.0.0.1:{port}"
+
+    def stats(self):
+        return {"disk_mb": round(sum(f.lstat().st_blocks * 512 for f in self.dir.rglob("*")) / 2**20, 1)}
+
+
+# ---- a real machine reached over SSH ------------------------------------------------------------------------
+
+
+class Remote(Env):
+    """Uses the caller's own SSH configuration and keys; host keys are checked as usual."""
+
+    def __init__(self, meta):
+        super().__init__(meta)
+        name = meta["backend"].split(":")[1]
+        found = [r for r in remotes() if r["name"] == name]
+        if not found:
+            raise Error(f"remote {name} is no longer configured")
+        self.target = found[0]["target"]
+
+    def _create(self, h, mount, disk_gb, nested):
+        if mount or nested:
+            raise Error("remote environments copy files in; they have no mounts and no nested virtualization")
+        self.meta["workdir"] = f"ulpose-envs/{self.name}"
+        r = self._posix(f"mkdir {self.meta['workdir'].replace('/', chr(92))}" if self.meta["os"] == "windows" else f"mkdir -p {q(self.meta['workdir'])}", 30)
+        if r.returncode:
+            raise Error(f"cannot use {self.target}: {r.stderr.decode(errors='replace').strip()}")
+
+    def argv(self, script, tty=False):
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *(["-t"] if tty else []), self.target, script]
+
+    def _script(self, command, cwd, env, run_id):
+        if self.meta["os"] != "windows":
+            return super()._script(command, cwd, env, run_id)
+        if env:
+            raise Error("variables cannot be passed to Windows remotes yet; set them inside the command")
+        return f'cd /d "{(cwd or self.meta["workdir"]).replace("/", chr(92))}" && {command}'
+
+    def push(self, src, dst=None, include_secrets=False):
+        if self.meta["os"] != "windows":
+            return super().push(src, dst, include_secrets)
+        src = Path(src).resolve()
+        files, skipped = project_files(src, include_secrets)
+        with tempfile.TemporaryFile() as t:
+            with tarfile.open(fileobj=t, mode="w") as tar:
+                for f in files:
+                    tar.add(src / f, f, recursive=False)
+            t.seek(0)
+            r = subprocess.run(self.argv(self._script("tar -xf -", dst, None, "")), stdin=t, capture_output=True)
+        if r.returncode:
+            raise Error(f"copying to {self.name} failed: {r.stderr.decode(errors='replace').strip()}")
+        audit("push", self.name, src=str(src), files=len(files), skipped=skipped)
+        return {"files": len(files), "to": dst or self.meta["workdir"], "skipped_as_secrets": skipped}
+
+    def _destroy(self):
+        d = self.meta["workdir"]
+        self._posix(f"rmdir /s /q {d.replace('/', chr(92))}" if self.meta["os"] == "windows" else f"rm -rf {q(d)}", 60)
+
+
+BACKENDS = {"microvm": MicroVM, "container": Container, "native": Native, "remote": Remote}

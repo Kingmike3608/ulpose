@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+# Stage 1 (initrd): load disk drivers, mount the root disk and shared tools, hand over to stage 2.
+# U_* variables arrive from the kernel command line.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+for m in /m/*; do insmod "$m"; done
+mount -t squashfs -o ro /dev/vdb /tools
+if [ -n "$U_BUILD" ]; then exec /tools/bb/sh /tools/mkimage; fi
+mount -t ext4 -o noatime,noinit_itable /dev/vda /new || { echo "ULPOSE-FAIL cannot mount root disk"; poweroff -f; }
+for d in proc sys dev; do mount --move /$d /new/$d; done
+mount --move /tools /new/.ulpose
+exec switch_root /new /.ulpose/bb/sh /.ulpose/boot

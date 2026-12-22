@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ulpose"
+version = "0.1.0"
+description = "Lightweight cross-platform test environments for developers and AI agents"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+ulpose = "ulpose.cli:main"
+
+[tool.setuptools]
+packages = ["ulpose"]
+
+[tool.setuptools.package-data]
+ulpose = ["guest/*", "vmm/*"]

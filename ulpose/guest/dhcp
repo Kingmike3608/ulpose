@@ -1,0 +1,9 @@
+#!/.ulpose/bb/sh
+# udhcpc event script.
+export PATH=/.ulpose/bb
+if [ "$1" = bound ] || [ "$1" = renew ]; then
+  ip addr replace "$ip/$mask" dev "$interface"
+  ip route replace default via "${router%% *}" dev "$interface"
+  rm -f /etc/resolv.conf
+  for s in $dns; do echo "nameserver $s"; done > /etc/resolv.conf
+fi
