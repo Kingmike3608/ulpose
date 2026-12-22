@@ -41,7 +41,7 @@ def _full_vm():
     def make():
         env = Env.create(image=label, temp=True)
         path = env.dir / "vm.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "kernel": str(boot / "out/kernel"), "initrd": str(boot / "out/initrd"), "balloonMB": 0,
+        path.write_text(json.dumps({**json.loads(path.read_text()), "kernel": str(boot / "out/kernel"), "initrd": str(boot / "out/initrd"),
                                     "cmdline": "root=/dev/vda rw console=hvc0 quiet", "disks": [{"path": str(env.dir / "disk.img"), "readOnly": False}]}))
         env.stop = lambda: (env._posix("systemctl poweroff"), env._wait_stopped(60))
         return env
@@ -102,14 +102,14 @@ def speed():
                 r = env.run(f"{'' if env.meta['os'] == 'windows' else './'}{exe}.exe")
                 if r["exit_code"]:
                     raise Error(f"{label}: {r['output']}")
-                out[label] = {**json.loads(r["output"].strip().splitlines()[-1]), "peak MB": r.get("peak_mb")}
+                out[label] = {**json.loads(r["output"].strip().splitlines()[-1]), "peak MB": r.get("peak_mb"), "peak MB on this Mac": env.stats().get("peak_memory_mb")}
     return out
 
 
 def container_in_vm(runs):
     """The container backend, measured by running ULPOSE with Podman inside a Linux environment: on a Mac, containers need a VM anyway."""
     label = prepared("cache-bench-podman", "debian:trixie-slim", "arm64", "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq "
-                     "--no-install-recommends podman python3 openssh-client netavark aardvark-dns iptables nftables passt ca-certificates >/dev/null")
+                     "--no-install-recommends podman catatonit python3 openssh-client netavark aardvark-dns iptables nftables passt ca-certificates >/dev/null")
     with Env.create(image=label, temp=True) as env:
         env.push(PKG, "/work/ulpose")
         r = env.run(f"python3 -m ulpose bench --json --runs {runs}")

@@ -19,6 +19,8 @@ RECIPES = (  # language, files that identify it, files that decide its dependenc
     ("go", ("go.mod",), ("go.mod", "go.sum"), "golang:1", "go mod download", "go test ./..."),
 )
 CONFIG = "ulpose.json"
+# The file belongs to the project, which may be hostile: it must not choose host folders to mount or remote machines.
+SETTINGS = {"test", "setup", "image", "arch", "profile", "net", "disk_gb", "real"}
 
 
 def inspect(project):
@@ -31,6 +33,8 @@ def inspect(project):
         saved = json.loads((root / CONFIG).read_text()) if (root / CONFIG).exists() else {}
     except ValueError as e:
         raise Error(f"{CONFIG} is not valid JSON: {e}") from None
+    if not isinstance(saved, dict) or not all(t in host.TARGETS and isinstance(v, dict) and v.keys() <= SETTINGS for t, v in saved.items()):
+        raise Error(f"{CONFIG} must map {', '.join(host.TARGETS)} to objects with only these settings: {', '.join(sorted(SETTINGS))}")
     found = {"image": recipe[3], "setup": recipe[4], "test": recipe[5]} if recipe else {}
     targets = {}
     for target in host.TARGETS:

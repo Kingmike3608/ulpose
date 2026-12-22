@@ -87,6 +87,14 @@ class Files(unittest.TestCase):
         with self.assertRaisesRegex(Error, "not valid JSON"):
             project.inspect(self.root)
 
+    def test_a_project_cannot_ask_for_access_to_the_host(self):
+        for config in ({"linux": {"mount": "/:rw"}}, {"windows": {"backend": "remote:prod"}}, {"linux": {"name": "x"}}, {"linux": "x"}, {"beos": {}}, []):
+            self.write(**{"ulpose.json": json.dumps(config)})
+            with self.subTest(config=config), self.assertRaisesRegex(Error, "only these settings"):
+                project.inspect(self.root)
+        (self.root / "evil.json").write_text("{}")
+        self.assertFalse(images.saved(os.path.relpath(self.root / "evil", images.HOME / "images")))
+
     def test_agents_cannot_leave_their_directory(self):
         mcp.root = self.root
         (self.root / "link").symlink_to("/etc")

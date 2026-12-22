@@ -38,5 +38,5 @@ fi
 # Without -F it returns once it is listening, so the VSOCK port only opens when logins will work.
 /.ulpose/bin/dropbear -s -k -W 1048576 -p 127.0.0.1:65022 -P /run/ulpose-ssh.pid -r /.ulpose/etc/hostkey -D /.ulpose/etc
 /.ulpose/bin/socat VSOCK-LISTEN:22,fork TCP:127.0.0.1:65022,nodelay &
-modprobe -a virtio_balloon virtio_rng &
+modprobe virtio_rng &
 while :; do wait; sleep 1; done

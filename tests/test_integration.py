@@ -207,6 +207,13 @@ class Lifecycle(Case):
         self.assertEqual((self.dir / "g").read_text(), "guest\n")
         self.assertEqual(self.out("cat g", ro), "guest")
 
+    def test_cached_files_do_not_pile_up(self):
+        env = self.new(image="alpine:3.22", profile="standard")
+        for i in range(4):
+            self.out(f"dd if=/dev/zero of=/big{i} bs=1M count=300 2>/dev/null", env)
+            time.sleep(0.5)
+        self.assertLess(env.stats()["memory_mb"], 900)  # of 2 GB; without trimming, about 1300
+
     def test_disk_limit(self):
         env = self.new(**ALPINE, disk_gb=12)
         self.assertGreater(int(self.out("df -k / | awk 'END {print $2}'", env)), 11 << 20)

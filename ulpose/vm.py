@@ -4,7 +4,7 @@ import json
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import Error
@@ -50,18 +50,34 @@ def probe():
     return json.loads(subprocess.check_output([helper(), "--probe"]))
 
 
+def _free_mac():
+    """A hardware address that no existing environment has. They are used again and again, because macOS has only 253 network
+    addresses for virtual machines and reserves one for each hardware address it has seen, for an hour or longer."""
+    prefix = HOME / "mac"
+    if not prefix.exists():
+        prefix.write_text(":".join(["06", *(f"{b:02x}" for b in os.urandom(4))]))  # 06: locally administered
+    used = set()
+    for p in HOME.glob("envs/*/vm.json"):
+        with suppress(FileNotFoundError):  # just destroyed
+            used.add(json.loads(p.read_text())["mac"])
+    for i in range(256):
+        if (mac := f"{prefix.read_text()}:{i:02x}") not in used:
+            return mac
+    raise Error("too many environments: macOS has network addresses for 253")
+
+
 def configure(d, *, kernel, initrd, disks, cpus, memory_mb, guest_env, shares=(), net=False, rosetta=False,
-              nested=False, idle=0, discard_on_idle=False, balloon_mb=0):
+              nested=False, idle=0, discard_on_idle=False):
     """Writes vm.json. guest_env entries reach the guest's init through the kernel command line."""
-    ids = probe()
     cmdline = " ".join(["console=hvc0", "quiet", "loglevel=3", "panic=1",
-                        # Zeroing pages on allocation would touch every page the balloon takes, defeating its purpose.
+                        # Zeroing pages on allocation touches memory that would otherwise stay unused: 18 MB in an idle guest.
                         "init_on_alloc=0", *(f"{k}={v}" for k, v in guest_env.items())])
-    (d / "vm.json").write_text(json.dumps({
-        "kernel": str(kernel), "initrd": str(initrd), "cmdline": cmdline, "mac": ids["mac"], "machineID": ids["machineID"],
-        "cpus": cpus, "memoryMB": memory_mb, "balloonMB": balloon_mb, "idleSeconds": idle, "discardOnIdle": discard_on_idle, "net": net, "rosetta": rosetta, "nested": nested,
-        "disks": [{"path": str(p), "readOnly": ro} for p, ro in disks],
-        "shares": [{"tag": t, "path": str(p), "readOnly": ro} for t, p, ro in shares]}, indent=1))
+    with lock("mac"):
+        (d / "vm.json").write_text(json.dumps({
+            "kernel": str(kernel), "initrd": str(initrd), "cmdline": cmdline, "mac": _free_mac() if net else "", "machineID": probe()["machineID"],
+            "cpus": cpus, "memoryMB": memory_mb, "idleSeconds": idle, "discardOnIdle": discard_on_idle, "net": net, "rosetta": rosetta, "nested": nested,
+            "disks": [{"path": str(p), "readOnly": ro} for p, ro in disks],
+            "shares": [{"tag": t, "path": str(p), "readOnly": ro} for t, p, ro in shares]}, indent=1))
 
 
 def spawn(d):

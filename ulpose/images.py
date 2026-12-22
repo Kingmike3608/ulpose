@@ -181,6 +181,11 @@ def info(name):
     return json.loads(path(name).with_suffix(".json").read_text())
 
 
+def saved(name):
+    """Whether this is a local image. A name with a slash never is: it could lead to a file elsewhere on the host."""
+    return "/" not in name and path(name).with_suffix(".json").exists()
+
+
 def available():
     return sorted(p.stem for p in (HOME / "images").glob("*.json"))
 
@@ -203,7 +208,7 @@ def clone(src, dst):
 
 def ensure(ref, arch):
     """Name of the local image for ref: a saved snapshot, or an OCI image pulled and converted on first use."""
-    if path(ref).exists() and path(ref).with_suffix(".json").exists():
+    if saved(ref):
         if info(ref)["arch"] != arch:
             raise Error(f"image {ref} is {info(ref)['arch']}, not {arch}")
         return ref

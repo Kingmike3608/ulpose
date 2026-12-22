@@ -26,10 +26,10 @@ HOME.mkdir(mode=0o700, parents=True, exist_ok=True)  # control sockets and keys 
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,24}")  # short: socket paths may not exceed 104 bytes on macOS
 IMAGE = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
-PROFILES = {  # memory cap in MB, memory available before the guest has to ask for more (0 = all of it), CPUs
-    "minimal": (256, 0, 1),
-    "standard": (2048, 512, 2),
-    "full": (4096, 1024, 4),
+PROFILES = {  # memory cap in MB, CPUs
+    "minimal": (256, 1),
+    "standard": (2048, 2),
+    "full": (4096, 4),
 }
 DEFAULT_IMAGE = {"linux": "debian:trixie-slim", "windows": "wine"}
 GUI_PACKAGES = "xvfb xdotool scrot"
@@ -49,11 +49,14 @@ fi
 find . -path '*-windows/*' -name '*.*' ! -name '*.tlb' ! -name '*.msstyles' -exec strip --strip-debug {{}} + 2>/dev/null || true
 apt-get purge -y -qq --autoremove binutils >/dev/null; rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 wineboot -i; wineserver -w
+# Drivers for hardware that no environment has, and services that programs can still start: together 80 MB.
+rm -f x86_64-*/wine{{bus,usb,bth}}.* /root/.wine/drive_c/windows/system32/drivers/wine{{bus,usb,bth}}.sys
+for s in PlugPlay Eventlog; do wine reg add 'HKLM\System\CurrentControlSet\Services\'$s /v Start /t REG_DWORD /d 3 /f; done
 wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f  # a crash must not wait for a click
 wine cmd /c ver 2>&1 | tee /tmp/ver; wineserver -k || true
 grep -q Windows /tmp/ver; ! grep 'rosetta error' /tmp/ver"""},
 }
-WINE_ENV = {"WINEDEBUG": "-all", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run", "LC_ALL": "C.UTF-8"}
+WINE_ENV = {"WINEDEBUG": "-all", "WINELOADER": "/usr/lib/wine/wine64", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run", "LC_ALL": "C.UTF-8"}
 WINE_EXPORT = "export " + " ".join(f"{k}={v}" for k, v in WINE_ENV.items())
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "target", ".build"}
 SECRETS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc", "*credentials*.json")
@@ -228,8 +231,10 @@ wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""
                 raise Error(f"cmd cannot represent {e.object[e.start]!r} in a command; put such text in a file instead") from None
             octal = "".join(chr(b) if 32 <= b < 127 and chr(b) not in "\\%'" else f"\\{b:03o}" for b in text)
             lines.append(f"printf '{octal}' > {batch}")
-            command = f"wine cmd /c {q('Z:' + batch.replace('/', chr(92)))}; r=$?; rm -f {batch}; [ $r = 0 ] && grep -qv '^0' {saved} 2>/dev/null && r=1; exit $r"
-        run = f"$S -c {q(command)}"
+            # Every x86_64 process costs 25 ms under Rosetta, hence no "wine" script, no second shell and native tools where they exist.
+            command = f"""$WINELOADER cmd /c {q('Z:' + batch.replace('/', chr(92)))}; r=$?; PATH=/.ulpose/bb:$PATH rm -f {batch}
+c=0; [ ! -e {saved} ] || read -r c < {saved}; [ $r = 0 ] && [ "${{c#0}}" = "$c" ] && r=1; exit $r"""
+        run = f"({command})" if self.meta["os"] == "windows" and not log else f"$S -c {q(command)}"
         lines += [self._prologue(run_id), *(f"export {k}={q(v)}" for k, v in (env or {}).items()),
                   f"cd {q(cwd or self.meta['workdir'])} || exit 1",
                   "S=sh; command -v bash >/dev/null 2>&1 && S=bash",
@@ -558,7 +563,7 @@ class MicroVM(Env):
                 raise Error(f"the disk limit cannot be below {disk.stat().st_size >> 30} GB for image {image}")
             os.truncate(disk, disk_gb << 30)
             m["grow"] = True
-        cap, floor, cpus = PROFILES[m["profile"]]
+        cap, cpus = PROFILES[m["profile"]]
         cap = min(cap, int(h["memory_gb"] * 1024) // 2)
         guest = {"U_HOST": self.name}
         shares = []
@@ -572,7 +577,7 @@ class MicroVM(Env):
                 raise Error("mount must be an existing directory, optionally followed by :rw")
             shares, guest["U_MOUNT"] = [("share", Path(path).resolve(), mode != "rw")], m["workdir"]
         vm.configure(self.dir, kernel=boot / "Image", initrd=boot / "initrd", disks=[(disk, False), (boot / "tools.img", True)],
-                     cpus=min(cpus, h["cpus"]), memory_mb=cap, balloon_mb=min(floor, cap), guest_env=guest, shares=shares, net=m["net"],
+                     cpus=min(cpus, h["cpus"]), memory_mb=cap, guest_env=guest, shares=shares, net=m["net"],
                      rosetta=m["arch"] == "x86_64", nested=nested, idle=m["idle"] and max(1, m["idle"] - self._linger()), discard_on_idle=m["temp"])
 
     def _linger(self):
@@ -718,11 +723,16 @@ class MicroVM(Env):
             audit("power-off", self.name, reason="did not respond")
 
     def _measure(self, run_id):
-        """Peak memory and CPU of everything the command started, from its cgroup, and whether the memory limit killed any of it."""
+        """Peak memory and CPU of everything the command started, from its cgroup, and whether the memory limit killed any of it.
+
+        Then trims cached files to 256 MB. Memory that the guest has touched never returns to macOS, so it is worth using again:
+        otherwise the cache grows into new memory with every command until it reaches the cap."""
         if self.state() != "running":
             return {}
         try:
-            r = self._posix(f"PATH=/.ulpose/bb; cd /sys/fs/cgroup/u/{run_id} && cat memory.peak && sed -n 's/^usage_usec //p' cpu.stat; sed -n 's/^oom_kill //p' memory.events; cat /run/{run_id}.rc 2>/dev/null; rm -f /run/{run_id}.rc; cd ..; rmdir {run_id} 2>/dev/null", 10)
+            r = self._posix(f"""PATH=/.ulpose/bb; cd /sys/fs/cgroup/u/{run_id} && cat memory.peak && sed -n 's/^usage_usec //p' cpu.stat; sed -n 's/^oom_kill //p' memory.events
+cat /run/{run_id}.rc 2>/dev/null; rm -f /run/{run_id}.rc; cd ..; rmdir {run_id} 2>/dev/null
+n=$(awk '$1 == "file" {{n += $2}} $1 == "shmem" {{n -= $2}} END {{printf "%d", n - {256 << 20}}}' memory.stat); [ $n -lt 0 ] || (echo $n > memory.reclaim) >/dev/null 2>&1 &""", 10)
             peak, cpu, killed, *code = map(int, r.stdout.split())
             return {"peak_mb": round(peak / 2**20, 1), "cpu_seconds": round(cpu / 1e6, 3), **({"out_of_memory": True} if killed else {}),
                     **({"exit_code": code[0] & 0xFFFFFFFF} if code else {})}  # the full code of a Windows program
@@ -776,14 +786,13 @@ class Container(Env):
         m = self.meta
         m["cli"] = h["container_cli"]
         ref = resolve_image(m["image"], m["arch"])
-        saved = images.path(ref).with_suffix(".json")
-        if saved.exists():
+        if images.saved(ref):
             ref = images.info(ref)["container"]
         else:
             reg = images.Registry(ref)  # Podman wants fully qualified names
             ref = f"{'docker.io' if reg.host == 'registry-1.docker.io' else reg.host}/{reg.repo}" + ("@" if reg.want.startswith("sha256:") else ":") + reg.want
         m["container"] = f"ulpose-{self.name}"
-        cap, _, cpus = PROFILES[m["profile"]]
+        cap, cpus = PROFILES[m["profile"]]
         args = ["--name", m["container"], "--hostname", self.name, "--init", "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
                 "--pids-limit", "4096", "--security-opt", "no-new-privileges",
                 "--platform", "linux/" + {"arm64": "arm64", "x86_64": "amd64"}[m["arch"]]]
