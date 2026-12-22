@@ -31,7 +31,7 @@ ulpose doctor
 
 You can also skip the installation and run `python3 -m ulpose` in the cloned folder.
 
-The first use of each image takes a few seconds to a few minutes, because it is downloaded and prepared. Windows takes longest, about two minutes. Everything is kept in `~/.ulpose`.
+The first use of each image takes a few seconds to a few minutes, because it is downloaded and prepared. Windows takes longest, about two and a half minutes. Everything is kept in `~/.ulpose`.
 
 ## Test a project
 
