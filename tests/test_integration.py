@@ -174,9 +174,16 @@ class Lifecycle(Case):
             Env.create(**ALPINE, disk_gb=1)
 
     def test_many_at_once(self):
-        with ThreadPoolExecutor(4) as pool:
-            envs = list(pool.map(lambda _: self.new(**ALPINE), range(4)))
-            self.assertEqual(list(pool.map(lambda e: self.out("hostname", e), envs)), [e.name for e in envs])
+        with ThreadPoolExecutor(5) as pool:
+            done = threading.Event()
+            watcher = pool.submit(lambda: [Env.overview() for _ in iter(done.is_set, True)])
+            try:
+                envs = list(pool.map(lambda _: self.new(**ALPINE), range(4)))
+                self.assertEqual(list(pool.map(lambda e: self.out("hostname", e), envs)), [e.name for e in envs])
+                list(pool.map(Env.destroy, envs))
+            finally:
+                done.set()
+            self.assertGreater(len(watcher.result()), 5)  # listing never fails, whatever else is going on
 
 
 class X86(Case):

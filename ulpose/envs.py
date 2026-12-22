@@ -110,7 +110,7 @@ class Env:
             raise Error(f"environment {name} already exists") from None
         try:
             env._create(h, mount=mount, disk_gb=disk_gb, nested=nested)
-            (env.dir / "env.json").write_text(json.dumps(env.meta, indent=1))
+            env._save()
         except BaseException:
             shutil.rmtree(env.dir, ignore_errors=True)
             raise
@@ -127,8 +127,30 @@ class Env:
 
     @staticmethod
     def list():
-        """All environments; the state of one whose remote or container has disappeared is "missing"."""
-        return [Env.get(p.parent.name) for p in sorted((HOME / "envs").glob("*/env.json"))]
+        """All environments. Others may be creating and destroying some at this moment, so one can vanish at any point."""
+        found = []
+        for p in sorted((HOME / "envs").glob("*/env.json")):
+            try:
+                found.append(Env.get(p.parent.name))
+            except (Error, FileNotFoundError):
+                pass
+        return found
+
+    @staticmethod
+    def overview():
+        """What each environment is, its state ("missing" if its remote or container is gone) and what it costs."""
+        rows = []
+        for env in Env.list():
+            try:
+                rows.append({**env.meta, "state": env.state(), **env.stats()})
+            except FileNotFoundError:
+                pass
+        return rows
+
+    def _save(self):
+        tmp = self.dir / "env.json.tmp"
+        tmp.write_text(json.dumps(self.meta, indent=1))
+        tmp.rename(self.dir / "env.json")  # atomic, because other processes list environments at any time
 
     def __enter__(self):
         return self
@@ -414,7 +436,8 @@ i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp
 
     def destroy(self):
         self._destroy()
-        shutil.rmtree(self.dir)
+        if self.dir.exists():
+            shutil.rmtree(self.dir)
         audit("destroy", self.name)
 
 
@@ -575,7 +598,7 @@ class MicroVM(Env):
                     raise Error(f"{self.name} did not start:\n{self.logs()[-3000:]}")
             if self.meta.pop("grow", None):
                 self._posix("/.ulpose/bin/resize2fs /dev/vda")
-                (self.dir / "env.json").write_text(json.dumps(self.meta, indent=1))
+                self._save()
         audit("start", self.name, resumed=resuming)
 
     def _boot(self):

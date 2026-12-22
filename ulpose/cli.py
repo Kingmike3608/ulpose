@@ -46,7 +46,7 @@ def create(a):
 
 
 def list_(a):
-    rows = [{**e.meta, "state": e.state(), "target": f"{e.meta['os']}/{e.meta['arch']}", "how": e.meta["execution"], **e.stats()} for e in Env.list()]
+    rows = [{**e, "target": f"{e['os']}/{e['arch']}", "how": e["execution"]} for e in Env.overview()]
     print(json.dumps(rows, indent=1)) if a.json else _table(rows, "name", "state", "target", "how", "image", "memory_mb", "peak_memory_mb", "disk_mb")
 
 
