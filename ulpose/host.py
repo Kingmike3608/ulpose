@@ -89,7 +89,7 @@ def routes(h, target, arch, remotes=()):
             add("macos-vm", "virtualized", "Apple hardware: Apple's licence allows macOS VMs only on Apple computers")
     for r in remotes:
         if r["os"] == target and r["arch"] == arch:
-            add(f"remote:{r['name']}", "remote", note=f"real machine {r['target']}")
+            add(f"remote:{r['name']}", "remote", note=f"real machine {r['target']}" + ("; untested: ULPOSE has not been tried with a Windows remote" if target == "windows" else ""))
     if not any(r["execution"] == "remote" for r in out):
         add("remote", "remote", f"a real {target} machine: run `ulpose remote add NAME user@host --os {target} --arch {arch}`")
     return out

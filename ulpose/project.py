@@ -19,6 +19,8 @@ RECIPES = (  # language, files that identify it, files that decide its dependenc
     ("go", ("go.mod",), ("go.mod", "go.sum"), "golang:1", "go mod download", "go test ./..."),
 )
 CONFIG = "ulpose.json"
+# The file belongs to the project, which may be hostile: it must not choose host folders to mount or remote machines.
+SETTINGS = {"test", "setup", "image", "arch", "profile", "net", "disk_gb", "real"}
 
 
 def inspect(project):
@@ -31,6 +33,8 @@ def inspect(project):
         saved = json.loads((root / CONFIG).read_text()) if (root / CONFIG).exists() else {}
     except ValueError as e:
         raise Error(f"{CONFIG} is not valid JSON: {e}") from None
+    if not isinstance(saved, dict) or not all(t in host.TARGETS and isinstance(v, dict) and v.keys() <= SETTINGS for t, v in saved.items()):
+        raise Error(f"{CONFIG} must map {', '.join(host.TARGETS)} to objects with only these settings: {', '.join(sorted(SETTINGS))}")
     found = {"image": recipe[3], "setup": recipe[4], "test": recipe[5]} if recipe else {}
     targets = {}
     for target in host.TARGETS:
@@ -71,7 +75,7 @@ def test(project, target="linux", timeout=1800, **options):
         entry["prepare_seconds"] = round(time.time() - began, 2)
         with Env.create(os=target, arch=arch, image=image, temp=True, **plan) as env:
             pushed = env.push(root)
-            entry["image"], entry["digest"] = env.meta["image"], env.meta.get("digest")
+            entry["image"], entry["digest"] = env.meta.get("ref") or env.meta["image"], env.meta.get("digest")
             if pushed["skipped_as_secrets"]:
                 entry["skipped_as_secrets"] = pushed["skipped_as_secrets"]
             if setup:
@@ -79,7 +83,7 @@ def test(project, target="linux", timeout=1800, **options):
                 if r["exit_code"] != 0:
                     return {**entry, "reason": f"setup failed with exit code {r['exit_code']}", "output": r["output"][-8000:]}
             r = env.run(command, timeout=timeout)
-            entry.update({k: r[k] for k in ("exit_code", "signal", "timed_out", "seconds", "peak_mb", "cpu_seconds") if r.get(k) is not None},
+            entry.update({k: r[k] for k in ("exit_code", "signal", "timed_out", "out_of_memory", "seconds", "peak_mb", "cpu_seconds") if r.get(k) is not None},
                          command=command, status="passed" if r["exit_code"] == 0 else "failed", output=r["output"][-16000:])
             entry["host_memory_mb"] = env.stats().get("peak_memory_mb")
     except Error as e:

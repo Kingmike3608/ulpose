@@ -1,11 +1,18 @@
 # Stage 2: PID 1 inside the environment. Prepares the kernel interfaces, starts the control channel, reaps orphans.
 export PATH=/.ulpose/bb:/.ulpose/bin
 mount -t tmpfs -o mode=755,nosuid,nodev run /run
-mkdir -p /dev/pts /dev/shm /lib/modules
+mkdir -p /dev/pts /dev/shm
 mount -t devpts -o mode=620,ptmxmode=666 devpts /dev/pts
 mount -t tmpfs -o nosuid,nodev shm /dev/shm
-mount -t cgroup2 cgroup /sys/fs/cgroup && echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
-mount --bind /.ulpose/modules /lib/modules
+# Commands share a budget that keeps 64 MB back for the kernel and the control channel. Without it, a program that fills
+# the memory leaves the guest busy evicting and reloading its own code, and nothing can get through to stop the program.
+mount -t cgroup2 cgroup /sys/fs/cgroup && cd /sys/fs/cgroup && echo '+cpu +memory +pids' > cgroup.subtree_control
+mkdir u && echo '+cpu +memory +pids' > u/cgroup.subtree_control
+echo $(($(awk '/^MemTotal/ {print $2}' /proc/meminfo) * 1024 - (64 << 20))) > u/memory.max
+echo 4096 > u/pids.max
+cd /
+k=$(uname -r) && mkdir -p /lib/modules/$k && mount --bind /.ulpose/modules/$k /lib/modules/$k  # other kernels can still be installed
+echo /.ulpose/bb/modprobe > /proc/sys/kernel/modprobe  # drivers load on demand, even in images without modprobe: containers need this
 hostname "$U_HOST"
 printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$U_HOST" > /etc/hosts
 ip link set lo up
@@ -31,5 +38,5 @@ fi
 # Without -F it returns once it is listening, so the VSOCK port only opens when logins will work.
 /.ulpose/bin/dropbear -s -k -W 1048576 -p 127.0.0.1:65022 -P /run/ulpose-ssh.pid -r /.ulpose/etc/hostkey -D /.ulpose/etc
 /.ulpose/bin/socat VSOCK-LISTEN:22,fork TCP:127.0.0.1:65022,nodelay &
-modprobe -a virtio_balloon virtio_rng &
+modprobe virtio_rng &
 while :; do wait; sleep 1; done

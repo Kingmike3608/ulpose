@@ -8,7 +8,7 @@ struct Config: Codable {
     struct Share: Codable { var tag: String; var path: String; var readOnly: Bool }
     var kernel, initrd, cmdline, mac, machineID: String
     var cpus, idleSeconds: Int
-    var memoryMB, balloonMB: UInt64
+    var memoryMB: UInt64
     var disks: [Disk]
     var shares: [Share]
     var net, rosetta, nested, discardOnIdle: Bool
@@ -49,6 +49,8 @@ func makeConfiguration(_ c: Config, _ dir: URL) throws -> VZVirtualMachineConfig
     }
     if c.rosetta {
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: "rosetta")
+        // Without its translation cache: that speeds up a program's later starts, but translates all of it at the first one,
+        // which takes 11 seconds and 1.9 GB for Node.
         fs.share = try VZLinuxRosettaDirectoryShare()
         v.directorySharingDevices.append(fs)
     }
@@ -66,7 +68,6 @@ func makeConfiguration(_ c: Config, _ dir: URL) throws -> VZVirtualMachineConfig
         fileHandleForReading: nil, fileHandleForWriting: try FileHandle(forWritingTo: log))
     v.serialPorts = [console]
     v.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-    v.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
     v.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
     try v.validate()
     return v
@@ -148,14 +149,7 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
                 self.vm.resume { if case .failure(let e) = $0 { fail("resume failed: \(e)") } }
             }
         } else {
-            vm.start {
-                if case .failure(let e) = $0 { fail("start failed: \(e)") }
-                // Memory the guest has touched never returns to macOS, so hold it back from the start: the guest
-                // deflates the balloon by itself when it would otherwise run out (VIRTIO_BALLOON_F_DEFLATE_ON_OOM).
-                if self.cfg.balloonMB > 0 {
-                    (self.vm.memoryBalloonDevices[0] as! VZVirtioTraditionalMemoryBalloonDevice).targetVirtualMachineMemorySize = self.cfg.balloonMB << 20
-                }
-            }
+            vm.start { if case .failure(let e) = $0 { fail("start failed: \(e)") } }
         }
         if cfg.idleSeconds > 0 {
             let t = DispatchSource.makeTimerSource(queue: .main)
@@ -252,7 +246,7 @@ if CommandLine.arguments.contains("--probe") {
     var nested = false
     if #available(macOS 15, *) { nested = VZGenericPlatformConfiguration.isNestedVirtualizationSupported }
     print("{\"vz\":\(VZVirtualMachine.isSupported),\"nested\":\(nested),\"rosetta\":\(VZLinuxRosettaDirectoryShare.availability == .installed),"
-        + "\"machineID\":\"\(VZGenericMachineIdentifier().dataRepresentation.base64EncodedString())\",\"mac\":\"\(VZMACAddress.randomLocallyAdministered().string)\"}")
+        + "\"machineID\":\"\(VZGenericMachineIdentifier().dataRepresentation.base64EncodedString())\"}")
     exit(0)
 }
 guard CommandLine.arguments.count == 2 else { fail("usage: ulpose-vmm <dir> | --probe") }

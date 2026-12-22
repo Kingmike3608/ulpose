@@ -46,7 +46,7 @@ def create(a):
 
 
 def list_(a):
-    rows = [{**e.meta, "state": e.state(), "target": f"{e.meta['os']}/{e.meta['arch']}", "how": e.meta["execution"], **e.stats()} for e in Env.list()]
+    rows = [{**e, "target": f"{e['os']}/{e['arch']}", "how": e["execution"]} for e in Env.overview()]
     print(json.dumps(rows, indent=1)) if a.json else _table(rows, "name", "state", "target", "how", "image", "memory_mb", "peak_memory_mb", "disk_mb")
 
 
@@ -65,7 +65,7 @@ def exec_(a):
 
 def shell(a):
     env = Env.get(a.name)
-    return env.call("cmd" if env.meta["os"] == "windows" else "exec $S -l", tty=sys.stdin.isatty())
+    return env.call("cmd" if env.meta["os"] == "windows" else "if command -v bash >/dev/null; then exec bash; else exec sh; fi", tty=sys.stdin.isatty())
 
 
 def screenshot(a):
@@ -120,7 +120,9 @@ def remote(a):
     if a.action == "add":
         if not (a.name and a.target and a.os and a.arch):
             raise Error("usage: ulpose remote add NAME USER@HOST --os OS --arch ARCH")
-        envs.add_remote(a.name, a.target, a.os, a.arch)
+        envs.set_remote(a.name, a.target, a.os, a.arch)
+    elif a.action == "remove":
+        envs.set_remote(a.name or "")
     _table(envs.remotes(), "name", "target", "os", "arch")
 
 
@@ -199,7 +201,7 @@ def main(argv=None):
     add("snapshot", lambda a: Env.get(a.name).snapshot(a.image), "save the files as a reusable image", "name", "image")
     add("images", images_, "list or remove local images").add_argument("--remove", nargs="+", metavar="IMAGE")
     add("screenshot", screenshot, "save a PNG of the virtual display", "name", "file")
-    add("input", lambda a: Env.get(a.name).input(*command), "send input: ulpose input NAME -- mousemove 200 150 click 1", "name")
+    add("input", lambda a: print(Env.get(a.name).input(*command), end=""), "send input: ulpose input NAME -- mousemove 200 150 click 1", "name")
     s = add("test", test, "test a project in a fresh environment: ulpose test --os linux [DIR] [-- COMMAND]")
     options(s)
     m = add("matrix", matrix, "test a project on several targets: ulpose matrix --os linux,linux/x86_64,macos")
@@ -211,7 +213,7 @@ def main(argv=None):
         x.add_argument("--timeout", type=int, default=1800)
         x.add_argument("--json", action="store_true")
     s = add("remote", remote, "use a real machine over SSH as a target")
-    s.add_argument("action", choices=("add", "list"))
+    s.add_argument("action", choices=("add", "remove", "list"))
     s.add_argument("name", nargs="?")
     s.add_argument("target", nargs="?")
     s.add_argument("--os", choices=host.TARGETS)

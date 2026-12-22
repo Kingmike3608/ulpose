@@ -72,7 +72,8 @@ def create_environment(os: OS = "linux", arch: Arch = None, image: str = None, n
 @tool
 def list_environments():
     """List environments with their state and what they cost this machine in memory and disk."""
-    return [{**{k: e.meta[k] for k in ("name", "os", "arch", "image", "execution")}, "state": e.state(), **e.stats()} for e in Env.list()]
+    shown = ("name", "os", "arch", "image", "execution", "state", "memory_mb", "peak_memory_mb", "cpu_seconds", "disk_mb")
+    return [{k: e[k] for k in shown if k in e} for e in Env.overview()]
 
 
 @tool
@@ -115,9 +116,9 @@ def screenshot(environment: str):
 
 @tool
 def send_input(environment: str, actions: list[str]):
-    """Mouse and keyboard input as xdotool arguments, e.g. ["mousemove","200","150","click","1"], ["type","hello"] or ["key","Return"]."""
-    Env.get(environment).input(*actions)
-    return {"ok": True}
+    """Mouse and keyboard input as xdotool arguments, e.g. ["mousemove","200","150","click","1"], ["type","hello"] or ["key","Return"].
+    Also lists window titles: ["search","--onlyvisible","--name",".","getwindowname","%@"]."""
+    return {"output": Env.get(environment).input(*actions)}
 
 
 @tool
