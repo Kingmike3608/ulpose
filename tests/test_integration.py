@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ulpose import Error, host, images, project
-from ulpose.envs import HOME, Env, prepared, set_remote
+from ulpose.envs import HOME, Env, collect_garbage, prepared, set_remote
 
 ALPINE = {"image": "alpine:3.22", "profile": "minimal"}
 MAC = sys.platform == "darwin"
@@ -136,6 +136,16 @@ class Linux(Case):
         self.assertLess(r["seconds"], 5)
         self.assertEqual(self.out("echo alive"), "alive")
 
+    def test_graphics(self):
+        env = self.new(**ALPINE)
+        self.out("apk add -q xterm", env)
+        blank = env.screenshot()
+        env.spawn("xterm")
+        self.assertIn("xterm", env.input("search", "--sync", "--onlyvisible", "--name", ".", "getwindowname", "%@"))  # waits for a window
+        env.input("mousemove", "50", "50", "type", "--delay", "20", "echo typed > /tmp/f\n")
+        self.assertEqual(self.out("sleep 0.5; cat /tmp/f", env), "typed")
+        self.assertNotEqual(env.screenshot(), blank)
+
     def test_fork_bomb(self):
         r = self.env.run("f() { f | f & }; f; while :; do :; done", timeout=2)  # the loop itself needs no new process
         self.assertTrue(r["timed_out"] or r["exit_code"], r)
@@ -176,6 +186,12 @@ class Lifecycle(Case):
         time.sleep(4)
         self.assertEqual((env.state(), temporary.state()), ("stopped", "stopped"))
         self.assertEqual(self.out("cat /root/f", env), "kept")
+        collect_garbage()
+        self.assertTrue(temporary.dir.exists())  # its owner may still be using it
+        temporary.meta["created"] = 0
+        temporary._save()
+        collect_garbage()
+        self.assertEqual((temporary.dir.exists(), env.dir.exists()), (False, True))
 
     def test_no_network(self):
         env = self.new(**ALPINE, net=False)
@@ -362,10 +378,10 @@ sed 's/^/127.0.0.1 /' /etc/ssh/ssh_host_ed25519_key.pub > /root/.ssh/known_hosts
         self.assertNotIn("skipped", r["output"])
 
     def test_podman(self):
-        self.check("", self.CONTAINER_TESTS, 13)
+        self.check("", self.CONTAINER_TESTS, 14)
 
     def test_docker(self):
-        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 13)
+        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 14)
 
     def test_ssh(self):
         self.check("mkdir -p /run/sshd; /usr/sbin/sshd; export ULPOSE_TEST_REMOTE=root@127.0.0.1", "Remote", 1)

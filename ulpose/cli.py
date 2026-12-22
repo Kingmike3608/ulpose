@@ -201,7 +201,7 @@ def main(argv=None):
     add("snapshot", lambda a: Env.get(a.name).snapshot(a.image), "save the files as a reusable image", "name", "image")
     add("images", images_, "list or remove local images").add_argument("--remove", nargs="+", metavar="IMAGE")
     add("screenshot", screenshot, "save a PNG of the virtual display", "name", "file")
-    add("input", lambda a: Env.get(a.name).input(*command), "send input: ulpose input NAME -- mousemove 200 150 click 1", "name")
+    add("input", lambda a: print(Env.get(a.name).input(*command), end=""), "send input: ulpose input NAME -- mousemove 200 150 click 1", "name")
     s = add("test", test, "test a project in a fresh environment: ulpose test --os linux [DIR] [-- COMMAND]")
     options(s)
     m = add("matrix", matrix, "test a project on several targets: ulpose matrix --os linux,linux/x86_64,macos")

@@ -441,12 +441,14 @@ i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp
         return r.stdout
 
     def input(self, *actions):
-        """Sends input through xdotool, e.g. input("mousemove", "100", "200", "click", "1") or input("type", "hello")."""
+        """Sends input through xdotool, e.g. input("mousemove", "100", "200", "click", "1") or input("type", "hello").
+        Returns what xdotool prints, so it can also look: input("search", "--onlyvisible", "--name", ".", "getwindowname", "%@")."""
         self.display()
         r = self._posix("DISPLAY=:0 xdotool " + shlex.join(actions), 60)
         audit("input", self.name, action=actions[0] if actions else "")
         if r.returncode:
             raise Error(f"input failed: {r.stderr.decode(errors='replace')[-500:]}")
+        return r.stdout.decode(errors="replace")
 
     # ---- the end --------------------------------------------------------------------------------------------
 
@@ -620,7 +622,7 @@ class MicroVM(Env):
         audit("start", self.name, resumed=resuming)
 
     def _boot(self):
-        for s in ("ssh.sock", "ctl.sock", "cm"):
+        for s in ("ssh.sock", "ctl.sock", "cm", "pids"):
             (self.dir / s).unlink(missing_ok=True)
         p = vm.spawn(self.dir)
         while not (self.dir / "ctl.sock").exists():
@@ -731,12 +733,20 @@ class MicroVM(Env):
         """What the environment costs this Mac: the VM process, its helper, and disk blocks not shared with the image."""
         out = {"disk_mb": round(_private_bytes(self.dir / "disk.img") / 2**20, 1)}
         if self.state() == "running":
-            pids = subprocess.run(["lsof", "-t", self.dir / "disk.img"], capture_output=True, text=True).stdout.split()
-            pids += subprocess.run(["lsof", "-t", self.dir / "ctl.sock"], capture_output=True, text=True).stdout.split()
-            use = [u for u in map(_process_usage, {int(p) for p in pids}) if u]
+            use = [u for u in map(_process_usage, self._pids()) if u]
             out.update(memory_mb=round(sum(u[0] for u in use) / 2**20, 1), peak_memory_mb=round(sum(u[1] for u in use) / 2**20, 1),
                        cpu_seconds=round(sum(u[2] for u in use), 2))
         return out
+
+    def _pids(self):
+        """The VM's process and its helper. Searching all processes for them is slow, so the answer is kept until the next boot."""
+        known = self.dir / "pids"
+        if known.exists():
+            return [int(p) for p in known.read_text().split()]
+        found = set(subprocess.run(["lsof", "-t", self.dir / "disk.img", self.dir / "ctl.sock"], capture_output=True, text=True).stdout.split())
+        if len(found) == 2:  # fewer while the VM is still starting
+            known.write_text(" ".join(found))
+        return [int(p) for p in found]
 
 
 def _process_usage(pid):

@@ -116,9 +116,9 @@ def screenshot(environment: str):
 
 @tool
 def send_input(environment: str, actions: list[str]):
-    """Mouse and keyboard input as xdotool arguments, e.g. ["mousemove","200","150","click","1"], ["type","hello"] or ["key","Return"]."""
-    Env.get(environment).input(*actions)
-    return {"ok": True}
+    """Mouse and keyboard input as xdotool arguments, e.g. ["mousemove","200","150","click","1"], ["type","hello"] or ["key","Return"].
+    Also lists window titles: ["search","--onlyvisible","--name",".","getwindowname","%@"]."""
+    return {"output": Env.get(environment).input(*actions)}
 
 
 @tool
