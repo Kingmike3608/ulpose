@@ -51,7 +51,8 @@ def inspect_project(path: str = "."):
 @tool
 def run_tests(path: str = ".", targets: list[str] = ["linux"], command: str = None, setup: str = None, image: str = None, timeout: int = 1800):
     """Test a project on one or more targets such as linux, linux/x86_64, windows or macos, each in a fresh environment, and report the results.
-    Dependencies installed by `setup` are cached. Windows needs `command`. `image` is any OCI image such as node:lts-slim."""
+    Dependencies installed by `setup` are cached. Windows needs `command`. `image` is any OCI image such as node:lts-slim.
+    `command` stops and fails at the first part that fails, even in a pipe. The report keeps the end of long output, so leave out `| tail`."""
     return project.matrix(_host_path(path), targets, test=command, setup=setup, image=image, timeout=timeout)
 
 

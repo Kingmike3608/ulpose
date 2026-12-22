@@ -515,6 +515,16 @@ def collect_garbage():
             env.destroy()
 
 
+def strict(command, target):
+    """The command, made to fail if any part of it does. Shells report only the last part, so `pytest | tail` would count as a pass."""
+    if target != "windows":
+        # shortcut: an old dash still misses failures inside a pipe, handle that once an image turns up that has no bash either
+        return f"set -e; (set -o pipefail) 2>/dev/null && set -o pipefail\n{command}"
+    if re.search(r"[|&\n]", re.sub(r'"[^"\n]*"|\^.|&&|\|\||[<>]&\d', "", command.strip())):  # cmd has no such mode
+        raise Error("cmd reports only the last part of a command, so a failure could go unnoticed: join the parts with &&, without | or &")
+    return command
+
+
 def prepared(label, base, arch, setup, project=None, profile="full"):
     """Name of an image with `setup` already applied to `base`: built once, then reused as a dependency cache."""
     if images.path(label).with_suffix(".json").exists():
@@ -525,7 +535,7 @@ def prepared(label, base, arch, setup, project=None, profile="full"):
         with Env.create(os="linux", arch=arch, image=base, profile=profile, temp=True) as env:
             if project:
                 env.push(project)
-            r = env.run(setup, timeout=1800)
+            r = env.run(strict(setup, "linux"), timeout=1800)
             if r["exit_code"] != 0:
                 raise Error(f"setup failed ({'timed out' if r['timed_out'] else 'exit ' + str(r['exit_code'])}):\n{r['output'][-4000:]}")
             env.snapshot(label, setup=setup.strip())

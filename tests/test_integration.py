@@ -349,6 +349,16 @@ class Projects(Case):
                 images.path(name).unlink()
                 images.path(name).with_suffix(".json").unlink()
 
+    def test_a_hidden_failure_is_not_a_pass(self):
+        for target, image in (("linux", "debian:trixie-slim"), ("linux", "alpine:3.22"), ("macos", None)):
+            for command in ("sh -c 'echo bad; exit 3' | tail -1", "sh -c 'echo bad; exit 3'; echo done"):
+                with self.subTest(target=target, image=image, command=command):
+                    r = project.test(self.dir, target, image=image, test=command)
+                    self.assertEqual((r["status"], r["exit_code"], r["output"][:3]), ("failed", 3, "bad"), r)
+            with self.subTest(target=target, image=image, setup=True):
+                self.assertIn("setup failed", project.test(self.dir, target, image=image, setup="false | cat", test="true").get("reason", ""))
+        self.assertIn("&&", project.test(self.dir, "windows", test="ver | more")["reason"])
+
     def test_nothing_to_run_is_not_a_pass(self):
         self.assertEqual(project.test(self.dir, "linux")["status"], "error")
 

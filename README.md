@@ -56,6 +56,8 @@ To adjust this, add an `ulpose.json` to the project:
 
 Possible settings are `test`, `setup`, `image`, `arch`, `profile`, `net`, `disk_gb` and `real`. An empty `setup` skips the detected one.
 
+Setup and test commands run with `set -eo pipefail`: the first part that fails stops the command and fails the test, so `pytest | tail` fails when pytest does. `cmd` on Windows has nothing like it, so parts of a Windows command must be joined with `&&`.
+
 ## Let an AI agent use it
 
 The agent gets 15 tools: it can create environments, run commands, copy files, test projects, take screenshots, click, type, save snapshots and clean up. It can copy files only from and to the folder given with `--root`.
