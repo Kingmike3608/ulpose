@@ -214,6 +214,14 @@ class Lifecycle(Case):
             time.sleep(0.5)
         self.assertLess(env.stats()["memory_mb"], 900)  # of 2 GB; without trimming, about 1300
 
+    def test_deleted_files_give_their_space_back(self):
+        env = self.new(image="alpine:3.22")
+        self.out("dd if=/dev/urandom of=/big bs=1M count=200 2>/dev/null; sync", env)
+        self.assertGreater(env.stats()["disk_mb"], 200)
+        self.out("rm /big", env)
+        env.stop()
+        self.assertLess(env.stats()["disk_mb"], 20)
+
     def test_disk_limit(self):
         env = self.new(**ALPINE, disk_gb=12)
         self.assertGreater(int(self.out("df -k / | awk 'END {print $2}'", env)), 11 << 20)

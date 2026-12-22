@@ -607,7 +607,7 @@ class MicroVM(Env):
         return ["ssh", "-F", "/dev/null", "-i", str(HOME / "id_ed25519"), *(["-t"] if tty else []),
                 # The private Unix socket already proves which guest this is, so host keys add nothing here.
                 "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=FATAL",
-                "-o", "ControlMaster=auto", "-o", f"ControlPath={self.dir}/cm", "-o", f"ControlPersist={self._linger()}",
+                "-o", "ControlMaster=auto", "-o", f'ControlPath="{self.dir}/cm"', "-o", f"ControlPersist={self._linger()}",
                 "-o", f"ProxyCommand=nc -U {q(str(self.dir / 'ssh.sock'))}", f"root@{self.name}", script]
 
     def start(self):
@@ -638,6 +638,8 @@ class MicroVM(Env):
         r = subprocess.run(self.argv(f"/.ulpose/bb/date -s @{int(time.time())} >/dev/null; mkdir -p {q(self.meta['workdir'])}"),
                            stdin=subprocess.DEVNULL, capture_output=True)
         if r.returncode:
+            with open(self.dir / "vmm.log", "ab") as log:
+                log.write(r.stderr)
             p.kill()  # never leave an unreachable guest running: the next attempt opens the same disk
             p.wait()
         return r.returncode == 0
@@ -676,7 +678,7 @@ class MicroVM(Env):
         if not IMAGE.fullmatch(image) or images.path(image).exists():
             raise Error(f"cannot save as {image!r}: the name is invalid or already taken")
         if self.state() == "running":
-            self._posix("sync")
+            self._posix("sync; /.ulpose/bb/fstrim /; sync")  # leaves out what was deleted
         images.save(image, self.dir / "disk.img", {"ref": self.meta.get("ref"), "digest": self.meta.get("digest"), "arch": self.meta["arch"],
                                                    "env": self.meta["image_env"], "parent": self.meta["image"], "setup": setup})
         audit("snapshot", self.name, image=image)

@@ -51,13 +51,13 @@ def probe():
 
 
 def _free_mac():
-    """A hardware address that no existing environment has. They are used again and again, because macOS has only 253 network
+    """A hardware address that no other environment or image builder has. They are used again and again, because macOS has only 253 network
     addresses for virtual machines and reserves one for each hardware address it has seen, for an hour or longer."""
     prefix = HOME / "mac"
     if not prefix.exists():
         prefix.write_text(":".join(["06", *(f"{b:02x}" for b in os.urandom(4))]))  # 06: locally administered
     used = set()
-    for p in HOME.glob("envs/*/vm.json"):
+    for p in (*HOME.glob("envs/*/vm.json"), *HOME.glob("b*/vm.json")):
         with suppress(FileNotFoundError):  # just destroyed
             used.add(json.loads(p.read_text())["mac"])
     for i in range(256):

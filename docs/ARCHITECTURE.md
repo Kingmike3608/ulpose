@@ -54,26 +54,35 @@ flowchart TB
 
 1. The root disk is an APFS clone of the image, so creating it takes no time and no space.
 2. `ulpose-vmm` boots an Alpine kernel directly, without firmware or a boot loader. A small initial RAM disk mounts the root disk and a read-only tools disk.
-3. The guest runs no init system. One shell script starts an SSH server that listens only on a virtual socket. On the host that is a Unix socket in a private folder, so no network is involved and nothing listens on a port.
+3. The guest runs no init system. One shell script starts an SSH server that can be reached only through a virtual socket. On the Mac that is a Unix socket in a private folder, so no network is involved and nothing listens on a port.
 4. Every command gets its own control group in the guest, which measures it and lets a timeout end everything it started.
+5. Hardware addresses are used again and again. macOS has 253 network addresses for virtual machines and reserves one for about an hour for each hardware address it sees, so a new one every time would run out after 253 environments in an hour.
 
-Images come from any OCI registry, such as Docker Hub. A throwaway VM unpacks the layers onto a disk, because a Mac cannot write ext4 and needs no root rights this way.
+Images come from any OCI registry, such as Docker Hub. A throwaway VM unpacks the layers onto a disk, because a Mac cannot write ext4 and needs no root rights this way. When an environment stops or is saved as an image, the space of deleted files goes back to the Mac. That halved the Windows image, from 2 GB to 1 GB.
 
 ## Memory
 
-Most of the work went here. These are one-off experiments on the machine above.
+Memory that a guest has touched never returns to macOS while the VM runs. Apple's balloon device does not change that. So the aim is that a guest touches as little as possible, and that idle environments shut down.
 
-- **Memory a guest has touched never comes back.** Apple's balloon device does not return it to macOS. So the balloon is filled at boot and holds memory back from the guest until a program needs it. Installing Python and Git then ended at 275 MB on the host instead of 531 MB, and took 12.4 s instead of 10.2 s.
-- **The kernel must not zero pages on allocation** (`init_on_alloc=0`), or filling the balloon would touch all of the memory it is meant to save.
-- **Commands share a budget 64 MB below the total.** In a 256 MB guest, a program that ate all memory left the kernel reloading its own code for seconds, and nothing could reach the guest to stop the program. With the budget it is killed within 0.3 s. A kernel setting that kills earlier (`min_ttl_ms`) also killed harmless programs, so it was rejected.
-- **Idle environments shut down, they are not suspended.** A resumed VM occupies its full memory limit, a fresh start does not, and it takes only half a second. Suspending is there for when processes must survive.
+- **Cached files are trimmed to 256 MB after each command.** Linux keeps every file it has read, in fresh memory for as long as there is some. Six commands that each copied and searched a Go installation took 2038 MB of the Mac without trimming and 1048 MB with it, at the same speed.
+- **Memory is not zeroed when it is allocated** (`init_on_alloc=0`), which saves 18 MB in an idle guest.
+- **Commands share a budget 64 MB below the total.** In a 256 MB guest, a program that ate all memory left the kernel reloading its own code for seconds, and nothing could reach the guest to stop the program. With the budget it is killed within 0.3 s.
+- **Idle environments shut down, they are not suspended.** A resumed VM occupies its full memory limit, a fresh start does not, and it takes only 0.6 seconds. Suspending is there for when processes must survive.
 - **About half of an idle guest is the Linux kernel itself.** Much less than what is listed in the benchmarks would need a different kernel build.
 
-| Profile | Memory limit | Held back until needed | CPUs |
-|---|---:|---:|---:|
-| `minimal` | 256 MB | nothing | 1 |
-| `standard` | 2 GB | 1.5 GB | 2 |
-| `full` | 4 GB, at most half of the Mac's | 3 GB | 4 |
+| Profile | Memory limit | CPUs |
+|---|---:|---:|
+| `minimal` | 256 MB | 1 |
+| `standard` | 2 GB | 2 |
+| `full` | 4 GB, at most half of the Mac's | 4 |
+
+Tried and rejected, because each made ordinary work too slow or unreliable. Times and sizes are single runs.
+
+| Idea | Result |
+|---|---|
+| Hold back 1.5 of 2 GB with the balloon until a program needs it | A Go build ended at 500 MB instead of 590 MB. But a program that filled 900 MB took 13.6 s instead of 2.0 s, since the kernel empties the balloon only once memory has run out |
+| Limit the file cache while a command runs (`memory.high`) | Copying 9,000 files took 8.0 s instead of 4.2 s |
+| Kill programs earlier when memory gets short (`min_ttl_ms`) | Also killed harmless programs |
 
 ## Windows
 
@@ -81,6 +90,7 @@ Windows programs run under Wine 10 in the x86_64 Linux VM, and Rosetta translate
 
 - **Rosetta aborts on an instruction that Wine uses** to reload two segment registers after a signal. That killed every program that catches an access violation or pauses a thread, such as anything written in Go. The setup script replaces those four bytes with a no-op of the same length in the local copy. 64-bit code does not use these registers.
 - **32-bit programs cannot run,** because Rosetta does not translate 32-bit code.
+- **Wine starts without its USB, input device and Bluetooth drivers,** and starts the event log and plug-and-play services only when a program asks. In a fresh environment that took 405 MB instead of 491 MB.
 - Commands go through a batch file, since Wine passes quotes to `cmd` in a way that `cmd` misreads. Characters outside code page 437 are refused in commands. They work in files.
 - Exit codes keep all 32 bits, so a crash shows as `3221225477` (`0xC0000005`), as on Windows.
 
@@ -97,6 +107,7 @@ Processes run on your own Mac in Apple's sandbox. They can write only inside the
 | Virtualization.framework | Used. Part of macOS, boots Linux directly, and offers virtual sockets, Rosetta and suspend |
 | Hypervisor.framework | Not used. It would mean writing a virtual machine monitor, to save part of a small overhead |
 | Rosetta 2 | Used for x86_64. [Apple calls macOS 27 the final release to support it](https://developer.apple.com/news/?id=w5ngl9k2) for most Mac apps, and does not mention Linux VMs there. x86_64 Linux and Windows targets may stop working after that |
+| Rosetta's translation cache | Not used. It made a Go build faster (7.9 s instead of 18.6 s), but it translates whole programs before their first start: 11.2 s and 1.9 GB for Node, instead of 0.7 s and 265 MB |
 | Wine | Used inside the VM. On the Mac itself it would share your files, and Homebrew's [Wine cask is disabled](https://formulae.brew.sh/cask/wine-stable) |
 | Docker, Podman, containerd | Used on Linux hosts through Podman or Docker. On a Mac they need a Linux VM anyway |
 | Namespaces, cgroups | Control groups are used for every command. Namespaces come with the containers |

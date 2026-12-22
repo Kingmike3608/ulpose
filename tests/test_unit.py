@@ -2,13 +2,15 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("ULPOSE_HOME", tempfile.mkdtemp())  # keep the user's own environments out of this
 
-from ulpose import Error, envs, host, images, mcp, project  # noqa: E402
+from ulpose import Error, envs, host, images, mcp, project, vm  # noqa: E402
 
 MAC = {"os": "macos", "arch": "arm64", "hypervisor": True, "compiler": True, "rosetta": True, "rosetta_linux": True}
 LINUX = {"os": "linux", "arch": "x86_64", "container_cli": "podman"}
@@ -115,6 +117,23 @@ class Parsing(unittest.TestCase):
         for ref in ("", "UPPER", "a b", "x;rm", "http://x/y"):
             with self.assertRaises(Error):
                 images.Registry(ref)
+
+    def test_every_vm_has_its_own_hardware_address(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(vm, "HOME", Path(home)):
+            seen = []
+            for d in ("envs/one", "b123", "envs/two"):  # b...: a VM that builds an image
+                seen.append(vm._free_mac())
+                (Path(home) / d).mkdir(parents=True)
+                (Path(home) / d / "vm.json").write_text(json.dumps({"mac": seen[-1]}))
+            self.assertEqual([m[-2:] for m in seen], ["00", "01", "02"])
+            (Path(home) / "envs/one/vm.json").unlink()
+            self.assertEqual(vm._free_mac(), seen[0])  # free again
+
+    def test_spaces_in_the_path(self):
+        with mock.patch.object(envs, "HOME", Path("/a b")):
+            _, *options, _ = envs.MicroVM({"name": "x", "idle": 0}).argv("true")
+        parsed = subprocess.run(["ssh", "-G", *options], capture_output=True, text=True)
+        self.assertIn("\ncontrolpath /a b/envs/x/cm\n", parsed.stdout, parsed.stderr)
 
     def test_output_is_bounded(self):
         c = envs._Capture(io.BufferedReader(io.BytesIO(b"start" + b"x" * 1_000_000 + b"end")), 1000)

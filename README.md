@@ -2,7 +2,7 @@
 
 Light, disposable environments for testing software on another operating system, for developers and AI coding agents.
 
-An environment is created, started and running its first command in about half a second, and an idle one costs roughly 80 MB of memory. [Measurements](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md)
+A Linux environment is created, started and running its first command in 0.6 seconds, and takes about 120 MB of memory when idle, or 80 MB in the smallest profile. A conventional virtual machine on the same Mac needs 2.1 seconds and 243 MB. Windows programs, through Wine, need 3 seconds and 440 MB. [Measurements](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md)
 
 ## What a passing test means
 
@@ -81,7 +81,7 @@ ulpose list                                           # state, memory and disk u
 ulpose destroy box
 ```
 
-- `--profile minimal`, `standard` or `full` limits memory to 256 MB, 2 GB or 4 GB. Memory is only taken when it is needed.
+- `--profile minimal`, `standard` or `full` limits memory to 256 MB, 2 GB or 4 GB. An environment starts small, grows with what you run in it, and gives the memory back when it shuts down.
 - Environments shut down after 15 minutes without use and start again by themselves. Files stay.
 - `--no-net` removes the network. `--mount DIR` shares a folder, read-only.
 - `ulpose prune` deletes caches. `ulpose COMMAND --help` explains the rest.

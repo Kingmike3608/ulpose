@@ -142,7 +142,7 @@ def markdown(report):
     def table(rows, first):
         columns = list(dict.fromkeys(k for r in rows.values() for k in r))
         return [f"| {first} | " + " | ".join(columns) + " |", "|---|" + "---:|" * len(columns),
-                *(f"| {name} | " + " | ".join("-" if r.get(c) is None else f"{r[c]:g}" for c in columns) + " |" for name, r in rows.items())]
+                *(f"| {name} | " + " | ".join("-" if r.get(c) is None else f"{round(r[c]) if r[c] >= 10 else r[c]:g}" for c in columns) + " |" for name, r in rows.items())]
 
     h = report["host"]
     lines = [f"{report['time']}, {h.get('cpu') or h['arch']}, {h['memory_gb']:g} GB, {h['os']} {h['version']}. Times are medians of {report['runs']} runs, in milliseconds.", "",
