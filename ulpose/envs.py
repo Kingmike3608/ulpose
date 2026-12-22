@@ -71,11 +71,13 @@ def remotes():
     return json.loads(path.read_text()) if path.exists() else []
 
 
-def add_remote(name, target, target_os, arch):
-    if not NAME.fullmatch(name) or target.startswith("-"):
+def set_remote(name, target=None, target_os=None, arch=None):
+    """Adds or replaces a remote machine; without a target, forgets it."""
+    if not NAME.fullmatch(name) or (target or "").startswith("-"):
         raise Error("remote names use a-z, 0-9 and dashes, and the target must be user@host")
     rest = [r for r in remotes() if r["name"] != name]
-    (HOME / "remotes.json").write_text(json.dumps([*rest, {"name": name, "target": target, "os": target_os, "arch": arch}], indent=1))
+    new = [{"name": name, "target": target, "os": target_os, "arch": arch}] if target else []
+    (HOME / "remotes.json").write_text(json.dumps(rest + new, indent=1))
 
 
 class Env:
@@ -231,7 +233,7 @@ wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""
         lines += [self._prologue(run_id), *(f"export {k}={q(v)}" for k, v in (env or {}).items()),
                   f"cd {q(cwd or self.meta['workdir'])} || exit 1",
                   "S=sh; command -v bash >/dev/null 2>&1 && S=bash",
-                  f"nohup {run} > {log} 2>&1 < /dev/null & echo $!" if log else f"{run}; exit $?"]
+                  f"nohup {run} > {q(log)} 2>&1 < /dev/null & echo $!" if log else f"{run}; exit $?"]
         return "\n".join(x for x in lines if x)
 
     def _launch(self, command, cwd, env, run_id, tty=False, log=None):
@@ -243,10 +245,10 @@ wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""
         if not env and len(script) < 8000:
             return self.argv(script, tty)
         path = f"{self.scratch}/.ulpose-{run_id}"
-        up = subprocess.run(self.argv(f"umask 077; cat > {path}"), input=f'rm -f "$0"\n{script}\n'.encode(), capture_output=True)
+        up = subprocess.run(self.argv(f"umask 077; cat > {q(path)}"), input=f'rm -f "$0"\n{script}\n'.encode(), capture_output=True)
         if up.returncode:
             raise Error(f"cannot reach {self.name}: {up.stderr.decode(errors='replace').strip()}")
-        return self.argv(f"sh {path}", tty)
+        return self.argv(f"exec sh {q(path)}", tty)
 
     def call(self, command, cwd=None, env=None, tty=False):
         """Runs a command attached to this terminal and returns its exit code."""
@@ -355,8 +357,11 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
         """Copies a file or directory out. The archive comes from the guest, so it is treated as hostile."""
         self.start()
         src = PurePosixPath(self.meta["workdir"]) / src
+        if src.name in ("", ".."):
+            raise Error("name the file or directory to copy")
         dst = Path(dst).resolve()
         dst.mkdir(parents=True, exist_ok=True)
+        root = os.path.realpath(dst / src.name)
         p = subprocess.Popen(self.argv(f"cd {q(str(src.parent))} && {self.tar} -cf - {q('./' + src.name)}"),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         errors, total, count = _Capture(p.stderr, 4000), 0, 0
@@ -366,7 +371,16 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
             total, count = total + member.size, count + 1
             if total > PULL_LIMIT:
                 raise Error(f"refusing to copy more than {PULL_LIMIT >> 30} GB out of {self.name}")
-            return tarfile.data_filter(member, path)  # rejects absolute paths, .. and links that leave dst
+            member = tarfile.data_filter(member, path)  # rejects absolute paths, .. and device files
+            ends = [member.name]
+            if member.issym():
+                ends.append(os.path.join(os.path.dirname(member.name), member.linkname))
+            elif member.islnk():
+                ends.append(member.linkname)
+            # Only what was asked for: other files in dst, such as .git/hooks/pre-commit, may later run on the host.
+            if any(os.path.commonpath([root, os.path.realpath(dst / end)]) != root for end in ends):
+                raise Error(f"refusing {member.name!r} from {self.name}: it is or leads outside {src.name}")
+            return member
 
         try:
             with tarfile.open(fileobj=p.stdout, mode="r|") as t:
@@ -377,6 +391,8 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
             raise Error(f"unsafe file in the archive from {self.name}: {e}") from None
         except (tarfile.ReadError, subprocess.TimeoutExpired):
             failed = True
+        except OSError as e:
+            raise Error(f"cannot write {src.name} into {dst}: {e.strerror}") from None
         finally:
             p.kill()
             p.wait()
@@ -467,8 +483,10 @@ class _Capture:
 
 def project_files(root, include_secrets=False):
     """(files to copy, files held back as likely secrets), relative to root. Follows .gitignore where there is one."""
-    listed = subprocess.run(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True)
-    files = sorted({f for f in listed.stdout.decode(errors="surrogateescape").split("\0") if f}) if listed.returncode == 0 else []
+    files = []
+    if shutil.which("git"):
+        listed = subprocess.run(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True)
+        files = sorted({f for f in listed.stdout.decode(errors="surrogateescape").split("\0") if f}) if listed.returncode == 0 else []
     if not files:  # not a repository, or a build output directory that the repository ignores
         for d, dirs, names in os.walk(root):
             links = [x for x in dirs if os.path.islink(os.path.join(d, x))]
@@ -612,6 +630,9 @@ class MicroVM(Env):
         # The helper holds this connection until the guest answers. Setting the clock matters after a resume.
         r = subprocess.run(self.argv(f"/.ulpose/bb/date -s @{int(time.time())} >/dev/null; mkdir -p {q(self.meta['workdir'])}"),
                            stdin=subprocess.DEVNULL, capture_output=True)
+        if r.returncode:
+            p.kill()  # never leave an unreachable guest running: the next attempt opens the same disk
+            p.wait()
         return r.returncode == 0
 
     def _wait_stopped(self, seconds):
@@ -754,7 +775,7 @@ class Container(Env):
         m["container"] = f"ulpose-{self.name}"
         cap, _, cpus = PROFILES[m["profile"]]
         args = ["--name", m["container"], "--hostname", self.name, "--init", "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
-                "--pids-limit", "4096", "--security-opt", "no-new-privileges", "--workdir", m["workdir"],
+                "--pids-limit", "4096", "--security-opt", "no-new-privileges",
                 "--platform", "linux/" + {"arm64": "arm64", "x86_64": "amd64"}[m["arch"]]]
         if not m["net"]:
             args += ["--network", "none"]
@@ -788,7 +809,7 @@ class Container(Env):
         subprocess.run([self.meta["cli"], "rm", "--force", "--volumes", self.meta["container"]], capture_output=True)
 
     def _prologue(self, run_id):
-        return "[ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0"
+        return f"mkdir -p {q(self.meta['workdir'])}; [ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0"
 
     def _kill(self, run_id):
         # A container's cgroup is read-only from inside, so the only complete kill is stopping it; files survive.
@@ -891,17 +912,25 @@ class Remote(Env):
     def _create(self, h, mount, disk_gb, nested):
         if mount or nested:
             raise Error("remote environments copy files in; they have no mounts and no nested virtualization")
-        self.meta["workdir"] = f"ulpose-envs/{self.name}"
-        r = self._posix(f"mkdir {self.meta['workdir'].replace('/', chr(92))}" if self.meta["os"] == "windows" else f"mkdir -p {q(self.meta['workdir'])}", 30)
+        base = f"ulpose-envs/{self.name}"
+        r = self._posix(f"mkdir {base.replace('/', chr(92))}" if self.meta["os"] == "windows" else f"umask 077; mkdir -p {base}/work {base}/tmp && cd {base} && pwd", 30)
         if r.returncode:
             raise Error(f"cannot use {self.target}: {r.stderr.decode(errors='replace').strip()}")
+        self.meta["workdir"] = base if self.meta["os"] == "windows" else r.stdout.decode().splitlines()[-1] + "/work"
+
+    @property
+    def scratch(self):
+        return str(PurePosixPath(self.meta["workdir"]).parent / "tmp")
 
     def argv(self, script, tty=False):
         return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *(["-t"] if tty else []), self.target, script]
 
     def _script(self, command, cwd, env, run_id, log=None):
         if self.meta["os"] != "windows":
-            return super()._script(command, cwd, env, run_id, log)
+            # sshd makes the first shell the leader of a process group. Its number is kept only while the command runs,
+            # because afterwards it may belong to an unrelated process.
+            pid = q(f"{self.scratch}/{run_id}.pid")
+            return f"echo $$ > {pid}\n" + super()._script(f"trap {q('rm -f ' + pid)} EXIT\n{command}", cwd, env, run_id, log)
         if env or log:
             raise Error("Windows remotes do not support passing variables or background commands yet")
         return f'cd /d "{(cwd or self.meta["workdir"]).replace("/", chr(92))}" && {command}'
@@ -922,11 +951,15 @@ class Remote(Env):
         audit("push", self.name, src=str(src), files=len(files), skipped=skipped)
         return {"files": len(files), "to": dst or self.meta["workdir"], "skipped_as_secrets": skipped}
 
+    def _kill(self, run_id="*"):
+        if self.meta["os"] != "windows":
+            self._posix(f"cd {q(self.scratch)} && for f in {run_id}.pid; do [ -e $f ] && kill -9 -$(cat $f); rm -f $f; done", 30)
+
     def _destroy(self):
         if not self.target:
             return  # nothing here can reach the files any more
-        d = self.meta["workdir"]
-        self._posix(f"rmdir /s /q {d.replace('/', chr(92))}" if self.meta["os"] == "windows" else f"rm -rf {q(d)}", 60)
+        self._kill()
+        self._posix(f"rmdir /s /q ulpose-envs\\{self.name}" if self.meta["os"] == "windows" else f"rm -rf ulpose-envs/{self.name}", 60)
 
 
 BACKENDS = {"microvm": MicroVM, "container": Container, "native": Native, "remote": Remote}

@@ -12,6 +12,7 @@ echo $(($(awk '/^MemTotal/ {print $2}' /proc/meminfo) * 1024 - (64 << 20))) > u/
 echo 4096 > u/pids.max
 cd /
 k=$(uname -r) && mkdir -p /lib/modules/$k && mount --bind /.ulpose/modules/$k /lib/modules/$k  # other kernels can still be installed
+echo /.ulpose/bb/modprobe > /proc/sys/kernel/modprobe  # drivers load on demand, even in images without modprobe: containers need this
 hostname "$U_HOST"
 printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$U_HOST" > /etc/hosts
 ip link set lo up

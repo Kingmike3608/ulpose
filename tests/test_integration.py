@@ -1,5 +1,6 @@
 """Tests in real environments, without mocks. They need an Apple silicon Mac and, the first time, a network connection.
 The classes are independent, so parts can run at the same time: python3 -m unittest tests.test_integration.Linux"""
+import io
 import json
 import os
 import secrets
@@ -7,18 +8,21 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ulpose import Error, images, project
-from ulpose.envs import HOME, Env
+from ulpose import Error, host, images, project
+from ulpose.envs import HOME, Env, prepared, set_remote
 
 ALPINE = {"image": "alpine:3.22", "profile": "minimal"}
+MAC = sys.platform == "darwin"
 
 
 class Case(unittest.TestCase):
@@ -54,7 +58,7 @@ class Linux(Case):
         self.assertEqual(self.env.run("exit 3")["exit_code"], 3)
         r = self.env.run("kill -SEGV $$")
         self.assertEqual((r["exit_code"], r["signal"]), (139, "SIGSEGV"))
-        self.assertEqual(self.env.run("exit 3")["execution"], "virtualized")
+        self.assertEqual(r["execution"], "virtualized" if MAC else "containerized")
 
     def test_timeout_kills_every_process(self):
         r = self.env.run("sleep 301 & setsid sleep 301 & sleep 301", timeout=1)
@@ -92,10 +96,28 @@ class Linux(Case):
         self.assertEqual((self.dir / "back/p/sub/ü n.txt").read_text(), "sub/ü n.txt")
 
     def test_hostile_archives_are_refused(self):
-        self.out("mkdir -p evil && ln -sf /etc evil/abs && ln -sf ../../../../outside evil/up")
-        with self.assertRaisesRegex(Error, "unsafe"):
-            self.env.pull("evil", self.dir)
-        self.assertEqual([p for p in self.dir.rglob("*") if p.is_symlink()], [])
+        def entry(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.size = kind, link, 4 * (kind == tarfile.REGTYPE)
+            return info
+
+        config = self.dir / ".git/config"
+        config.parent.mkdir()
+        config.write_text("good")
+        folder = entry("out", tarfile.DIRTYPE)
+        for name, members in {"another file": [entry(".git/config")], "absolute": [entry("/etc/x")], "parent": [entry("out/../../x")],
+                              "absolute link": [folder, entry("out/l", tarfile.SYMTYPE, "/etc")],
+                              "symbolic link": [folder, entry("out/l", tarfile.SYMTYPE, "../.git"), entry("out/l/config")],
+                              "hard link": [folder, entry("out/l", tarfile.LNKTYPE, ".git/config"), entry("out/l")]}.items():
+            with tarfile.open(self.dir / "a.tar", "w") as t:
+                for m in members:
+                    t.addfile(m, io.BytesIO(b"evil"))
+            self.env.push(self.dir / "a.tar", "/tmp")
+            self.out("printf '#!/bin/sh\ncat /tmp/a.tar' > /tmp/tar && chmod +x /tmp/tar")
+            with self.subTest(name), unittest.mock.patch.object(self.env, "tar", "/tmp/tar"), self.assertRaisesRegex(Error, "refusing|unsafe"):
+                self.env.pull("out", self.dir)  # the guest answers with an archive of its choice
+            self.assertEqual(config.read_text(), "good")
+            self.assertEqual([p for p in self.dir.rglob("*") if p.is_symlink()], [])
         with self.assertRaisesRegex(Error, "cannot copy"):
             self.env.pull("missing", self.dir)
 
@@ -104,19 +126,21 @@ class Linux(Case):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        self.env.forward(8000, port)
-        with socket.create_connection(("127.0.0.1", port), 5) as s:
+        address, port = self.env.forward(8000, port).split(":")
+        with socket.create_connection((address, int(port)), 5) as s:
             self.assertEqual(s.recv(100), b"hello\n")
 
     def test_memory_limit(self):
         r = self.env.run("""awk 'BEGIN {for (i = 0; ; i++) a[i] = sprintf("%1000d", i)}'""", timeout=60)
-        self.assertEqual((r["signal"], r.get("out_of_memory")), ("SIGKILL", True), r)
+        self.assertEqual((r["signal"], r.get("out_of_memory")), ("SIGKILL", True if MAC else None), r)
         self.assertLess(r["seconds"], 5)
         self.assertEqual(self.out("echo alive"), "alive")
 
     def test_fork_bomb(self):
-        r = self.env.run("f() { f | f & }; f; sleep 30", timeout=2)
+        r = self.env.run("f() { f | f & }; f; while :; do :; done", timeout=2)  # the loop itself needs no new process
         self.assertTrue(r["timed_out"] or r["exit_code"], r)
+        if not MAC and not r["timed_out"]:
+            self.env.stop()  # containers do not track which processes a command left behind, so only a restart ends them
         self.assertLess(int(self.out("ls /proc | grep -c '^[0-9]'")), 100)
 
 
@@ -137,11 +161,11 @@ class Lifecycle(Case):
         env, image = self.new(**ALPINE), f"t-{secrets.token_hex(3)}"
         self.out("echo one > /root/f", env)
         env.snapshot(image)
-        self.addCleanup(lambda: [images.path(image).with_suffix(s).unlink() for s in (".img", ".json")])
+        self.addCleanup(lambda: [images.path(image).with_suffix(s).unlink(missing_ok=True) for s in (".img", ".json")])
         self.out("echo two > /root/f", env)
         copy = self.new(image=image, profile="minimal")
         self.assertEqual(self.out("cat /root/f", copy), "one")
-        with self.assertRaisesRegex(Error, "already taken"):
+        with self.assertRaisesRegex(Error, "already"):
             env.snapshot(image)
 
     def test_idle_environments_shut_down(self):
@@ -296,6 +320,55 @@ class Projects(Case):
 
     def test_nothing_to_run_is_not_a_pass(self):
         self.assertEqual(project.test(self.dir, "linux")["status"], "error")
+
+
+@unittest.skipUnless(os.environ.get("ULPOSE_TEST_REMOTE"), "set ULPOSE_TEST_REMOTE to the user@host of a Linux machine with this one's architecture")
+class Remote(Case):
+    def test_everything(self):
+        set_remote("t", os.environ["ULPOSE_TEST_REMOTE"], "linux", host.detect()["arch"])
+        self.addCleanup(set_remote, "t")
+        env = self.new(backend="remote:t")
+        r = env.run("exit 3")
+        self.assertEqual((r["exit_code"], r["execution"]), (3, "remote"))
+        (self.dir / "a file").write_text("text")
+        env.push(self.dir)
+        self.assertEqual(env.run('cat "a file"; echo "$X"', env={"X": 'q"$x'})["output"], 'textq"$x\n')
+        env.pull("a file", self.dir / "back")
+        self.assertEqual((self.dir / "back/a file").read_text(), "text")
+        self.assertTrue(env.run("sleep 311 & sleep 312", timeout=1)["timed_out"])
+        self.assertEqual(self.out("pgrep -f 'sleep 31[12]' | wc -l", env), "0")
+        job = env.spawn("echo started; sleep 313")
+        self.assertEqual(self.out(f"sleep 0.2; cat '{job['log']}'", env), "started")
+        other = self.new(backend="remote:t")
+        env.destroy()
+        self.assertEqual(self.out(f"pgrep -f 'sleep 31[3]' | wc -l; ls ~/ulpose-envs", other), f"0\n{other.name}")
+
+
+@unittest.skipUnless(MAC, "uses an environment as the Linux machine")
+class LinuxHost(Case):
+    """The same tests on a Linux host, where environments are containers, and over SSH."""
+    SETUP = """export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 procps ca-certificates \\
+podman catatonit netavark aardvark-dns nftables docker.io docker-cli tini iptables openssh-client openssh-server >/dev/null
+ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519 && cp /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys && ssh-keygen -A
+sed 's/^/127.0.0.1 /' /etc/ssh/ssh_host_ed25519_key.pub > /root/.ssh/known_hosts"""
+    CONTAINER_TESTS = "Linux Lifecycle.test_snapshots_are_independent Lifecycle.test_no_network Lifecycle.test_mounts Lifecycle.test_many_at_once"
+
+    def check(self, prepare, tests, count):
+        env = self.new(image=prepared("cache-linux-host-tests", "debian:trixie-slim", "arm64", self.SETUP), profile="full")
+        env.push(Path(__file__).parents[1])
+        r = env.run(f"{prepare}\npython3 -m unittest {' '.join('tests.test_integration.' + t for t in tests.split())}", timeout=140)
+        self.assertEqual(r["exit_code"], 0, r["output"])
+        self.assertRegex(r["output"], rf"(?m)^Ran {count} tests? in")
+        self.assertNotIn("skipped", r["output"])
+
+    def test_podman(self):
+        self.check("", self.CONTAINER_TESTS, 13)
+
+    def test_docker(self):
+        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 13)
+
+    def test_ssh(self):
+        self.check("mkdir -p /run/sshd; /usr/sbin/sshd; export ULPOSE_TEST_REMOTE=root@127.0.0.1", "Remote", 1)
 
 
 class Agent(Case):

@@ -120,7 +120,9 @@ def remote(a):
     if a.action == "add":
         if not (a.name and a.target and a.os and a.arch):
             raise Error("usage: ulpose remote add NAME USER@HOST --os OS --arch ARCH")
-        envs.add_remote(a.name, a.target, a.os, a.arch)
+        envs.set_remote(a.name, a.target, a.os, a.arch)
+    elif a.action == "remove":
+        envs.set_remote(a.name or "")
     _table(envs.remotes(), "name", "target", "os", "arch")
 
 
@@ -211,7 +213,7 @@ def main(argv=None):
         x.add_argument("--timeout", type=int, default=1800)
         x.add_argument("--json", action="store_true")
     s = add("remote", remote, "use a real machine over SSH as a target")
-    s.add_argument("action", choices=("add", "list"))
+    s.add_argument("action", choices=("add", "remove", "list"))
     s.add_argument("name", nargs="?")
     s.add_argument("target", nargs="?")
     s.add_argument("--os", choices=host.TARGETS)
