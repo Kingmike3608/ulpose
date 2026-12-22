@@ -17,4 +17,4 @@ ulpose = "ulpose.cli:main"
 packages = ["ulpose"]
 
 [tool.setuptools.package-data]
-ulpose = ["guest/*", "vmm/*"]
+ulpose = ["guest/*", "vmm/*", "bench.go"]

@@ -34,13 +34,27 @@ PROFILES = {  # memory cap in MB, memory available before the guest has to ask f
 DEFAULT_IMAGE = {"linux": "debian:trixie-slim", "windows": "wine"}
 GUI_PACKAGES = "xvfb xdotool scrot"
 TEMPLATES = {  # images made by running a setup script on top of another image
-    "wine": {"base": "debian:trixie-slim", "arch": "x86_64", "setup": f"""
+    # Wine reloads %ds and %es (8e d8 8e c0) whenever it leaves a signal handler. 64-bit code ignores both, but Rosetta
+    # aborts on the load, which would kill every program that catches an access violation or pauses a thread, as garbage
+    # collectors do. A no-op of the same length replaces it. Rosetta cannot run 32-bit code at all, so those files go too.
+    "wine": {"base": "debian:trixie-slim", "arch": "x86_64", "setup": rf"""
+set -e
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq --no-install-recommends wine wine64 xauth fonts-liberation {GUI_PACKAGES} >/dev/null
-rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
-wineboot -i; wineserver -w; wine cmd /c ver"""},
+apt-get update -qq; apt-get install -y -qq --no-install-recommends wine wine64 xauth fonts-liberation ca-certificates binutils {GUI_PACKAGES} >/dev/null
+cd /usr/lib/x86_64-linux-gnu/wine
+if [ -e /run/rosetta ]; then
+  rm -rf i386-windows
+  LC_ALL=C sed -i 's/\x8e\xd8\x8e\xc0/\x0f\x1f\x40\x00/g' x86_64-unix/ntdll.so
+fi
+find . -path '*-windows/*' -name '*.*' ! -name '*.tlb' ! -name '*.msstyles' -exec strip --strip-debug {{}} + 2>/dev/null || true
+apt-get purge -y -qq --autoremove binutils >/dev/null; rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+wineboot -i; wineserver -w
+wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f  # a crash must not wait for a click
+wine cmd /c ver 2>&1 | tee /tmp/ver; wineserver -k || true
+grep -q Windows /tmp/ver; ! grep 'rosetta error' /tmp/ver"""},
 }
-WINE_ENV = {"WINEDEBUG": "-all", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run"}
+WINE_ENV = {"WINEDEBUG": "-all", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run", "LC_ALL": "C.UTF-8"}
+WINE_EXPORT = "export " + " ".join(f"{k}={v}" for k, v in WINE_ENV.items())
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "target", ".build"}
 SECRETS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc", "*credentials*.json")
 NOT_SECRET = ("*.example", "*.sample", "*.template", "*.pub")
@@ -113,6 +127,7 @@ class Env:
 
     @staticmethod
     def list():
+        """All environments; the state of one whose remote or container has disappeared is "missing"."""
         return [Env.get(p.parent.name) for p in sorted((HOME / "envs").glob("*/env.json"))]
 
     def __enter__(self):
@@ -169,23 +184,40 @@ class Env:
 
     # ---- running commands -----------------------------------------------------------------------------------
 
-    def _script(self, command, cwd, env, run_id):
-        """The shell script that runs one command. It outlives the command, so a crash is reported as 128 + signal."""
+    def _script(self, command, cwd, env, run_id, log=None):
+        """The shell script that runs one command. It outlives the command, so a crash is reported as 128 + signal.
+        With a log file, the command stays behind in the background and its process ID is printed."""
+        lines = []
         if self.meta["os"] == "windows":
-            env = {**WINE_ENV, **(env or {})}
-            command = "wine cmd /c " + q(command)
-        lines = [self._prologue(run_id), *(f"export {k}={q(v)}" for k, v in (env or {}).items()),
-                 f"cd {q(cwd or self.meta['workdir'])} || exit 1",
-                 "S=sh; command -v bash >/dev/null 2>&1 && S=bash",
-                 f"$S -c {q(command)}; exit $?"]
+            # One Wine session serves all commands: starting it takes a second, and it would hold on to the output of
+            # the command that started it. It has to begin after the display, or its windows never appear there.
+            lines.append(f"""{WINE_EXPORT}
+[ -e /run/wine ] || {{ {self._prologue('wine')}
+wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""")
+            # A batch file, because Wine escapes quotes inside arguments in a way that cmd does not understand.
+            # It also saves the full exit code: Linux keeps only the low 8 bits, which would turn a failure like 0x100 into 0.
+            batch, saved = f"{self.scratch}/{run_id}.bat", f"{self.scratch}/{run_id}.rc"
+            tail = ["set U_RC=%ERRORLEVEL%", f">Z:{saved} echo %U_RC%".replace("/", "\\"), "exit /b %U_RC%", ""]
+            try:
+                text = "\r\n".join(["@echo off", *command.splitlines(), *tail]).encode("cp437")  # how cmd reads batch files
+            except UnicodeEncodeError as e:
+                raise Error(f"cmd cannot represent {e.object[e.start]!r} in a command; put such text in a file instead") from None
+            octal = "".join(chr(b) if 32 <= b < 127 and chr(b) not in "\\%'" else f"\\{b:03o}" for b in text)
+            lines.append(f"printf '{octal}' > {batch}")
+            command = f"wine cmd /c {q('Z:' + batch.replace('/', chr(92)))}; r=$?; rm -f {batch}; [ $r = 0 ] && grep -qv '^0' {saved} 2>/dev/null && r=1; exit $r"
+        run = f"$S -c {q(command)}"
+        lines += [self._prologue(run_id), *(f"export {k}={q(v)}" for k, v in (env or {}).items()),
+                  f"cd {q(cwd or self.meta['workdir'])} || exit 1",
+                  "S=sh; command -v bash >/dev/null 2>&1 && S=bash",
+                  f"nohup {run} > {log} 2>&1 < /dev/null & echo $!" if log else f"{run}; exit $?"]
         return "\n".join(x for x in lines if x)
 
-    def _launch(self, command, cwd, env, run_id, tty=False):
+    def _launch(self, command, cwd, env, run_id, tty=False, log=None):
         """argv for one command. Long scripts, and any with caller-supplied variables, travel over stdin instead:
         SSH servers cap the command length, and process arguments are visible to other users of the host."""
         if env and any(not re.fullmatch(r"[A-Za-z_]\w*", k) for k in env):
             raise Error("invalid environment variable name")
-        script = self._script(command, cwd, env, run_id)
+        script = self._script(command, cwd, env, run_id, log)
         if not env and len(script) < 8000:
             return self.argv(script, tty)
         path = f"{self.scratch}/.ulpose-{run_id}"
@@ -224,8 +256,11 @@ class Env:
                 p.wait()
         seconds = time.monotonic() - began
         code = p.returncode
-        if code == 255 and not timed_out and self.state() != "running":
-            raise Error(f"{self.name} stopped while the command was running\n{self.logs()[-2000:]}")
+        if code == 255 and not timed_out and self.meta["backend"] == "microvm":
+            if self.state() != "running":
+                raise Error(f"{self.name} stopped while the command was running\n{self.logs()[-2000:]}")
+            # ssh also answers 255 when the shell around the command was killed, and then its children are still running.
+            self._kill(run_id)
         if code < 0:
             code = 128 - code  # killed locally (native backend): report it the way a shell would
         try:
@@ -237,14 +272,15 @@ class Env:
                 **self._measure(run_id), "output": out.text(), "output_bytes": out.total}
 
     def spawn(self, command, cwd=None, env=None):
-        """Starts a long-running command in the background; returns its log path inside the environment."""
-        if self.meta["os"] == "windows":
-            raise Error("background commands are not available for Windows targets; use `start` inside the command")
-        log = f"{self.scratch}/ulpose-{secrets.token_hex(3)}.log"
-        r = self.run(f"nohup sh -c {q(command)} > {log} 2>&1 < /dev/null & echo $!", cwd, env, timeout=30)
-        if r["exit_code"]:
-            raise Error(r["output"])
-        return {"pid": int(r["output"].split()[-1]), "log": log}
+        """Starts a long-running command in the background; returns its process ID and log path inside the environment."""
+        self.start()
+        run_id = secrets.token_hex(4)
+        audit("spawn", self.name, command=command, variables=sorted(env or ()))
+        log = f"{self.scratch}/{run_id}.log"
+        r = subprocess.run(self._launch(command, cwd, env, run_id, log=log), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if r.returncode or not r.stdout.strip().isdigit():
+            raise Error(f"could not start the command in {self.name}: {(r.stderr or r.stdout).strip()}")
+        return {"pid": int(r.stdout), "log": log}
 
     # ---- files ----------------------------------------------------------------------------------------------
 
@@ -264,7 +300,7 @@ rm -f .ulpose-old; [ -f .ulpose-files ] && mv .ulpose-files .ulpose-old
 {self.tar} -xf - || exit 1
 if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq -u | while IFS= read -r f; do rm -f -- "$f"; done; rm -f .ulpose-old; fi"""
         p = subprocess.Popen(self.argv(script), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        size = 0
+        errors, size = _Capture(p.stderr, 4000), 0
         try:
             with tarfile.open(fileobj=p.stdin, mode="w|") as t:
                 for f in files:
@@ -288,9 +324,8 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
             p.stdin.close()
         except BrokenPipeError:
             pass
-        err = p.stderr.read().decode(errors="replace").strip()
         if p.wait():
-            raise Error(f"copying to {self.name} failed: {err}")
+            raise Error(f"copying to {self.name} failed: {errors.text().strip()}")
         audit("push", self.name, src=str(src), dst=dst, files=len(files), skipped=skipped)
         return {"files": len(files), "bytes": size, "to": dst, "skipped_as_secrets": skipped}
 
@@ -302,11 +337,11 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
         dst.mkdir(parents=True, exist_ok=True)
         p = subprocess.Popen(self.argv(f"cd {q(str(src.parent))} && {self.tar} -cf - {q('./' + src.name)}"),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        total = 0
+        errors, total, count = _Capture(p.stderr, 4000), 0, 0
 
         def guard(member, path):
-            nonlocal total
-            total += member.size
+            nonlocal total, count
+            total, count = total + member.size, count + 1
             if total > PULL_LIMIT:
                 raise Error(f"refusing to copy more than {PULL_LIMIT >> 30} GB out of {self.name}")
             return tarfile.data_filter(member, path)  # rejects absolute paths, .. and links that leave dst
@@ -314,13 +349,18 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
         try:
             with tarfile.open(fileobj=p.stdout, mode="r|") as t:
                 t.extractall(dst, filter=guard)
+            p.stdout.read(1 << 16)  # padding after the last file
+            failed = p.wait(10) > 1 or not count  # tar exits with 1 when a file merely changed while it was read
         except tarfile.FilterError as e:
             raise Error(f"unsafe file in the archive from {self.name}: {e}") from None
-        except tarfile.ReadError:
-            raise Error(f"cannot copy {src} from {self.name}: {p.stderr.read().decode(errors='replace').strip()}") from None
+        except (tarfile.ReadError, subprocess.TimeoutExpired):
+            failed = True
         finally:
             p.kill()
             p.wait()
+            p.stdout.close()
+        if failed:
+            raise Error(f"cannot copy {src} from {self.name}: {errors.text().strip()}")
         audit("pull", self.name, src=str(src), dst=str(dst), bytes=total)
         return {"bytes": total, "to": str(dst / src.name)}
 
@@ -329,10 +369,13 @@ if [ -f .ulpose-old ]; then sort .ulpose-old .ulpose-files .ulpose-files | uniq 
     def _posix(self, script, timeout=300):
         """Runs a setup script in the guest's own shell, even when the target OS is Windows under Wine."""
         self.start()
-        return subprocess.run(self.argv(script), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        try:
+            return subprocess.run(self.argv(script), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Error(f"{self.name} does not respond") from None
 
     def display(self, size="1280x800"):
-        """Starts a virtual display if there is none yet; programs started afterwards draw on it."""
+        """Starts a virtual display if there is none yet; programs started afterwards draw on it. Ends running Windows programs."""
         if self.meta["backend"] not in ("microvm", "container"):
             raise Error("virtual displays exist only for microVM and container environments")
         if not re.fullmatch(r"\d{3,4}x\d{3,4}", size):
@@ -345,7 +388,8 @@ if ! command -v Xvfb >/dev/null || ! command -v scrot >/dev/null || ! command -v
   else echo "install Xvfb, xdotool and scrot in this image first"; exit 1; fi || exit 1
 fi >&2
 nohup Xvfb :0 -screen 0 {size}x24 -nolisten tcp >/tmp/xvfb.log 2>&1 </dev/null &
-i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp/xvfb.log >&2 && exit 1; sleep 0.05; done""")
+i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp/xvfb.log >&2 && exit 1; sleep 0.05; done
+[ ! -e /run/wine ] || {{ {WINE_EXPORT}; wineserver -k; rm /run/wine; }}""")
         if r.returncode:
             raise Error(f"cannot start a display in {self.name}: {(r.stderr + r.stdout).decode(errors='replace')[-1500:]}")
 
@@ -384,11 +428,12 @@ class _Capture:
         self.thread.start()
 
     def _drain(self, stream):
-        while chunk := stream.read1(65536):
-            self.total += len(chunk)
-            room = self.head_max - len(self.head)
-            self.head += chunk[:max(room, 0)]
-            self.tail = (self.tail + chunk[max(room, 0):])[-self.tail_max:]
+        with stream:
+            while chunk := stream.read1(65536):
+                self.total += len(chunk)
+                room = self.head_max - len(self.head)
+                self.head += chunk[:max(room, 0)]
+                self.tail = (self.tail + chunk[max(room, 0):])[-self.tail_max:]
 
     def text(self):
         self.thread.join(5)  # a background process may keep the pipe open; do not wait for it
@@ -418,7 +463,7 @@ def _secret(name):
 def collect_garbage():
     """Removes temporary environments whose owner died before destroying them."""
     for env in Env.list():
-        if env.meta["temp"] and time.time() - env.meta["created"] > 300 and env.state() == "stopped":
+        if env.meta["temp"] and time.time() - env.meta["created"] > 300 and env.state() in ("stopped", "missing"):
             env.destroy()
 
 
@@ -462,7 +507,7 @@ class MicroVM(Env):
         boot = images.boot_assets()
         image = images.ensure(resolve_image(m["image"], m["arch"]), m["arch"])
         info = images.info(image)
-        m.update(image=image, digest=info.get("digest"), image_env=info["env"])
+        m.update(image=image, ref=info.get("ref"), digest=info.get("digest"), image_env=info["env"])
         disk = self.dir / "disk.img"
         images.clone(images.path(image), disk)
         if disk_gb and disk_gb << 30 != disk.stat().st_size:
@@ -485,7 +530,11 @@ class MicroVM(Env):
             shares, guest["U_MOUNT"] = [("share", Path(path).resolve(), mode != "rw")], m["workdir"]
         vm.configure(self.dir, kernel=boot / "Image", initrd=boot / "initrd", disks=[(disk, False), (boot / "tools.img", True)],
                      cpus=min(cpus, h["cpus"]), memory_mb=cap, balloon_mb=min(floor, cap), guest_env=guest, shares=shares, net=m["net"],
-                     rosetta=m["arch"] == "x86_64", nested=nested, idle=m["idle"], discard_on_idle=m["temp"])
+                     rosetta=m["arch"] == "x86_64", nested=nested, idle=m["idle"] and max(1, m["idle"] - self._linger()), discard_on_idle=m["temp"])
+
+    def _linger(self):
+        """Seconds that the shared SSH connection stays open after a command. The VM is not idle until it closes."""
+        return max(1, min(60, (self.meta["idle"] or 60) // 2))
 
     def _control(self, command):
         """One request to the helper process; None when it is not running."""
@@ -509,8 +558,8 @@ class MicroVM(Env):
     def argv(self, script, tty=False):
         return ["ssh", "-F", "/dev/null", "-i", str(HOME / "id_ed25519"), *(["-t"] if tty else []),
                 # The private Unix socket already proves which guest this is, so host keys add nothing here.
-                "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
-                "-o", "ControlMaster=auto", "-o", f"ControlPath={self.dir}/cm", "-o", "ControlPersist=60",
+                "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=FATAL",
+                "-o", "ControlMaster=auto", "-o", f"ControlPath={self.dir}/cm", "-o", f"ControlPersist={self._linger()}",
                 "-o", f"ProxyCommand=nc -U {q(str(self.dir / 'ssh.sock'))}", f"root@{self.name}", script]
 
     def start(self):
@@ -577,7 +626,7 @@ class MicroVM(Env):
             raise Error(f"cannot save as {image!r}: the name is invalid or already taken")
         if self.state() == "running":
             self._posix("sync")
-        images.save(image, self.dir / "disk.img", {"ref": self.meta["image"], "digest": self.meta.get("digest"), "arch": self.meta["arch"],
+        images.save(image, self.dir / "disk.img", {"ref": self.meta.get("ref"), "digest": self.meta.get("digest"), "arch": self.meta["arch"],
                                                    "env": self.meta["image_env"], "parent": self.meta["image"], "setup": setup})
         audit("snapshot", self.name, image=image)
 
@@ -608,22 +657,30 @@ class MicroVM(Env):
         return text
 
     def _prologue(self, run_id):
-        lines = [f"C=/sys/fs/cgroup/run-{run_id}; /.ulpose/bb/mkdir -p $C && echo $$ > $C/cgroup.procs"]
+        lines = [f"C=/sys/fs/cgroup/u/{run_id}; /.ulpose/bb/mkdir -p $C && echo $$ > $C/cgroup.procs"]
         if self.meta["net"]:
             lines.append("while [ -e /run/net-pending ]; do /.ulpose/bb/sleep 0.02; done")
         lines += ["[ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0", *(f"export {k}={q(v)}" for k, _, v in (e.partition("=") for e in self.meta["image_env"]))]
         return "\n".join(lines)
 
     def _kill(self, run_id):
-        self._posix(f"echo 1 > /sys/fs/cgroup/run-{run_id}/cgroup.kill", 10)
+        try:
+            self._posix(f"PATH=/.ulpose/bb; cd /sys/fs/cgroup/u/{run_id} && echo 1 > cgroup.kill && while grep -q 'populated 1' cgroup.events; do sleep 0.02; done", 10)
+        except Error:  # an unreachable guest must not keep running; its files survive
+            self._control("kill")
+            self._wait_stopped(5)
+            audit("power-off", self.name, reason="did not respond")
 
     def _measure(self, run_id):
-        """Peak memory and CPU of everything the command started, from its cgroup."""
-        r = self._posix(f"PATH=/.ulpose/bb; cd /sys/fs/cgroup/run-{run_id} && cat memory.peak && sed -n 's/^usage_usec //p' cpu.stat; cd /; rmdir /sys/fs/cgroup/run-{run_id} 2>/dev/null", 10)
+        """Peak memory and CPU of everything the command started, from its cgroup, and whether the memory limit killed any of it."""
+        if self.state() != "running":
+            return {}
         try:
-            peak, cpu = r.stdout.split()
-            return {"peak_mb": round(int(peak) / 2**20, 1), "cpu_seconds": round(int(cpu) / 1e6, 3)}
-        except ValueError:
+            r = self._posix(f"PATH=/.ulpose/bb; cd /sys/fs/cgroup/u/{run_id} && cat memory.peak && sed -n 's/^usage_usec //p' cpu.stat; sed -n 's/^oom_kill //p' memory.events; cat /run/{run_id}.rc 2>/dev/null; rm -f /run/{run_id}.rc; cd ..; rmdir {run_id} 2>/dev/null", 10)
+            peak, cpu, killed, *code = map(int, r.stdout.split())
+            return {"peak_mb": round(peak / 2**20, 1), "cpu_seconds": round(cpu / 1e6, 3), **({"out_of_memory": True} if killed else {}),
+                    **({"exit_code": code[0] & 0xFFFFFFFF} if code else {})}  # the full code of a Windows program
+        except (Error, ValueError):
             return {}
 
     def stats(self):
@@ -693,7 +750,8 @@ class Container(Env):
         return [self.meta["cli"], "exec", "-i", *(["-t"] if tty else []), self.meta["container"], "sh", "-c", script]
 
     def state(self):
-        return "running" if self._cli("inspect", "--format", "{{.State.Running}}", self.meta["container"]) == "true" else "stopped"
+        r = subprocess.run([self.meta["cli"], "inspect", "--format", "{{.State.Running}}", self.meta["container"]], capture_output=True, text=True)
+        return "missing" if r.returncode else "running" if r.stdout.strip() == "true" else "stopped"
 
     def start(self):
         if self.state() != "running":
@@ -747,7 +805,8 @@ class Container(Env):
 
 
 class Native(Env):
-    """Runs on this Mac itself: writes stay inside the environment, and the user's home folder is unreadable."""
+    """Runs on this Mac itself: writes stay inside the environment, and personal files, other drives and temporary
+    files are unreadable. Command line tools in the user's PATH stay readable, even those in the home folder."""
 
     def _create(self, h, mount, disk_gb, nested):
         if mount or nested:
@@ -757,15 +816,15 @@ class Native(Env):
         for d in ("work", "home", "tmp"):
             (real / d).mkdir()
         self.meta["path"] = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        home = Path.home().resolve()
-        tools = [Path(p).resolve() for p in self.meta["path"].split(":") if p and Path(p).resolve().is_relative_to(home) and Path(p).resolve() != home]
+        private = [Path.home().resolve(), HOME.resolve(), *map(Path, ("/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders"))]
+        tools = [p for p in (Path(x).resolve() for x in self.meta["path"].split(":") if x) if p not in private and any(p.is_relative_to(x) for x in private)]
         tools += [p.parent / "lib" for p in tools if p.name == "bin" and (p.parent / "lib").is_dir()]
         quote = json.dumps  # sandbox profiles use the same string escapes
         (self.dir / "profile.sb").write_text("\n".join([
             "(version 1)", "(deny default)", '(import "system.sb")',
             "(allow process-fork)", "(allow process-exec*)", "(allow signal (target same-sandbox))", "(allow process-info* (target same-sandbox))",
             "(allow sysctl-read)", "(allow file-ioctl)", "(allow pseudo-tty)", "(allow ipc-posix-sem ipc-posix-shm)",
-            "(allow file-read*)", f"(deny file-read* (subpath {quote(str(home))}))", "(allow file-read-metadata)",
+            "(allow file-read*)", *(f"(deny file-read* (subpath {quote(str(p))}))" for p in private), "(allow file-read-metadata)",
             *(f"(allow file-read* (subpath {quote(str(p))}))" for p in tools),
             f'(allow file-read* file-write* (subpath {quote(str(real))}))', f'(deny file-write* (literal {quote(str(real / "profile.sb"))}) (literal {quote(str(real / "env.json"))}))',
             '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))',
@@ -797,10 +856,14 @@ class Remote(Env):
     def __init__(self, meta):
         super().__init__(meta)
         name = meta["backend"].split(":")[1]
-        found = [r for r in remotes() if r["name"] == name]
-        if not found:
-            raise Error(f"remote {name} is no longer configured")
-        self.target = found[0]["target"]
+        self.target = next((r["target"] for r in remotes() if r["name"] == name), None)
+
+    def state(self):
+        return "running" if self.target else "missing"
+
+    def start(self):
+        if not self.target:
+            raise Error(f"the remote of {self.name} is no longer configured")
 
     def _create(self, h, mount, disk_gb, nested):
         if mount or nested:
@@ -813,11 +876,11 @@ class Remote(Env):
     def argv(self, script, tty=False):
         return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *(["-t"] if tty else []), self.target, script]
 
-    def _script(self, command, cwd, env, run_id):
+    def _script(self, command, cwd, env, run_id, log=None):
         if self.meta["os"] != "windows":
-            return super()._script(command, cwd, env, run_id)
-        if env:
-            raise Error("variables cannot be passed to Windows remotes yet; set them inside the command")
+            return super()._script(command, cwd, env, run_id, log)
+        if env or log:
+            raise Error("Windows remotes do not support passing variables or background commands yet")
         return f'cd /d "{(cwd or self.meta["workdir"]).replace("/", chr(92))}" && {command}'
 
     def push(self, src, dst=None, include_secrets=False):
@@ -837,6 +900,8 @@ class Remote(Env):
         return {"files": len(files), "to": dst or self.meta["workdir"], "skipped_as_secrets": skipped}
 
     def _destroy(self):
+        if not self.target:
+            return  # nothing here can reach the files any more
         d = self.meta["workdir"]
         self._posix(f"rmdir /s /q {d.replace('/', chr(92))}" if self.meta["os"] == "windows" else f"rm -rf {q(d)}", 60)
 

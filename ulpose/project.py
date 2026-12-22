@@ -71,7 +71,7 @@ def test(project, target="linux", timeout=1800, **options):
         entry["prepare_seconds"] = round(time.time() - began, 2)
         with Env.create(os=target, arch=arch, image=image, temp=True, **plan) as env:
             pushed = env.push(root)
-            entry["image"], entry["digest"] = env.meta["image"], env.meta.get("digest")
+            entry["image"], entry["digest"] = env.meta.get("ref") or env.meta["image"], env.meta.get("digest")
             if pushed["skipped_as_secrets"]:
                 entry["skipped_as_secrets"] = pushed["skipped_as_secrets"]
             if setup:
@@ -79,7 +79,7 @@ def test(project, target="linux", timeout=1800, **options):
                 if r["exit_code"] != 0:
                     return {**entry, "reason": f"setup failed with exit code {r['exit_code']}", "output": r["output"][-8000:]}
             r = env.run(command, timeout=timeout)
-            entry.update({k: r[k] for k in ("exit_code", "signal", "timed_out", "seconds", "peak_mb", "cpu_seconds") if r.get(k) is not None},
+            entry.update({k: r[k] for k in ("exit_code", "signal", "timed_out", "out_of_memory", "seconds", "peak_mb", "cpu_seconds") if r.get(k) is not None},
                          command=command, status="passed" if r["exit_code"] == 0 else "failed", output=r["output"][-16000:])
             entry["host_memory_mb"] = env.stats().get("peak_memory_mb")
     except Error as e:

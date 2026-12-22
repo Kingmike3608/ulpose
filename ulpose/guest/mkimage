@@ -19,7 +19,7 @@ while read -r layer; do
   first=
   tar -xzpf "/in/$layer" -C /new --numeric-owner --xattrs --xattrs-include='*' --exclude='.wh.*'
 done < /in/layers
-mkdir -p /new/.ulpose /new/proc /new/sys /new/dev /new/run /new/tmp /new/lib/modules
+mkdir -p /new/.ulpose /new/proc /new/sys /new/dev /new/run /new/tmp
 chmod 1777 /new/tmp
 umount /new
 echo ULPOSE-OK

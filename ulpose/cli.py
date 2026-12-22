@@ -65,7 +65,7 @@ def exec_(a):
 
 def shell(a):
     env = Env.get(a.name)
-    return env.call("cmd" if env.meta["os"] == "windows" else "exec $S -l", tty=sys.stdin.isatty())
+    return env.call("cmd" if env.meta["os"] == "windows" else "if command -v bash >/dev/null; then exec bash; else exec sh; fi", tty=sys.stdin.isatty())
 
 
 def screenshot(a):
