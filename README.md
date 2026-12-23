@@ -2,7 +2,7 @@
 
 Light, disposable environments for testing software on another operating system, for developers and AI coding agents.
 
-A Linux environment is created, started and running its first command in 0.6 seconds, and takes about 120 MB of memory when idle, or 80 MB in the smallest profile. A conventional virtual machine on the same Mac needs 2.1 seconds and 243 MB. Windows programs, through Wine, need 3 seconds and 440 MB. [Measurements](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md)
+A Linux environment is created, started and running its first command in 0.6 seconds, and takes about 120 MB of memory when idle, or 80 MB in the smallest profile. A conventional virtual machine on the same Mac needs 2.1 seconds and 243 MB. Windows programs, through Wine, need 3 seconds and 440 MB. An AI agent that tests its work on Linux this way uses no more tokens than one that does not test, and [68% fewer than with the first version](#what-testing-costs-an-agent). [Measurements](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md)
 
 ## What a passing test means
 
@@ -66,8 +66,6 @@ An agent with a shell, such as Claude Code or Codex, only needs to know the comm
 To test on another operating system, run `ulpose test --os linux -- COMMAND` (or windows, macos) in the project folder. It copies the folder into a fresh environment, so it can follow your edits in the same command. `--image python:3.11-slim` picks a Linux image. The last lines say PASSED or FAILED and how it ran: compatibility-layer is Wine, not real Windows, and native is a sandbox on this Mac.
 ```
 
-[Measured on a sample task](docs/BENCHMARKS.md#what-it-costs-an-agent), this took Claude no more tokens than not testing on Linux at all.
-
 The MCP server costs more tokens, but does more: its 15 tools also create environments that stay, copy files, take screenshots, click, type and save snapshots. It works for agents without a shell, or with a sandboxed one. It can copy files only from and to the folder given with `--root`, while an agent's own shell has the limits you set for it.
 
 ```sh
@@ -76,6 +74,21 @@ codex mcp add ulpose -- ulpose mcp --root .           # Codex
 ```
 
 Other agents can start `ulpose mcp --root PROJECT` as an MCP server over stdio.
+
+### What testing costs an agent
+
+Claude Opus 5.5 had to make a small Python project work on Linux as well:
+
+| Setup | Tokens | Cost at API prices | Time | Tested on Linux |
+|---|---:|---:|---:|---|
+| Without ULPOSE | 109,000 to 114,000 | $0.21 to $0.22 | 34 to 37 s | no |
+| `ulpose test` | 96,000 | $0.19 | 42 s | yes |
+| MCP server | 152,000 | $0.27 | 43 s | yes |
+| MCP server, first version | 304,000 | $0.35 | 73 s | yes |
+
+Compared with the first version, `ulpose test` takes 68% fewer tokens, 47% less money and 42% less time. The MCP server takes 50% fewer tokens, 23% less money and 42% less time.
+
+`ulpose test` needs about as many tokens as not testing at all: the middle run of three used 88,000 either way. These are averages of 3 or 4 runs on one small project, and larger ones were not measured. [Details](docs/BENCHMARKS.md#what-it-costs-an-agent)
 
 ## Work in an environment
 
