@@ -46,6 +46,23 @@ Calculations run at nearly full speed everywhere. Creating many objects takes 1.
 
 In MB, stored once and shared by all environments that use them: Alpine 16 · Debian 113 · Debian for x86_64 92 · Python 166 · Node 292 · Go 314 · Windows, with Wine 1058.
 
+## What it costs an agent
+
+Claude Opus 5.5, in Claude Code 2.1.333, had to make a small Python project with 15 tests work on Linux as well. Averages of 3 runs, or 4 in the first row. Every run fixed all the bugs, which was checked afterwards on Linux and macOS.
+
+| Setup | Tokens | Cost at API prices | Time | Round trips | Tested on Linux |
+|---|---:|---:|---:|---:|---|
+| Sandboxed shell, without ULPOSE | 109,000 | $0.22 | 34 s | 4.3 | never |
+| Sandboxed shell, MCP server | 152,000 | $0.27 | 43 s | 5.7 | always |
+| Normal shell, without ULPOSE | 114,000 | $0.21 | 37 s | 5.3 | never |
+| Normal shell, `ulpose test` | 96,000 | $0.19 | 42 s | 4.3 | always |
+
+The last two rows cost the same in practice: the middle run used 88,000 tokens in both, and one run of each took longer. Some times include downloading a Linux image once, about 20 seconds.
+
+Claude reads everything again on every round trip, so the number of round trips decides the cost. The MCP server first needed 12 of them and 304,000 tokens, because Claude had to look up its tools and was told to ask what the machine can do first. Now the one tool for testing is there from the start.
+
+Having ULPOSE around costs something even when it is not used: about 650 tokens in every round trip for the MCP server, and 110 for the text in the README.
+
 ## Not measured
 
 Firecracker, WSL2, Hyper-V and Apple's `container` tool need another machine or a newer macOS. There are no numbers for them here, because numbers from other people's machines would not be comparable.

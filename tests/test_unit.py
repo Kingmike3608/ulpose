@@ -181,6 +181,16 @@ class Protocol(unittest.TestCase):
                 self.assertTrue(all(p.get("type") for p in t["inputSchema"]["properties"].values()))
         json.dumps(self.ask("tools/list"))
 
+    def test_testing_a_project_costs_an_agent_little(self):
+        tools = self.ask("tools/list")["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools if t.get("_meta", {}).get("anthropic/alwaysLoad")], ["run_tests"])
+        report = {"results": [{"status": s, "exit_code": c, "digest": "sha256:1", "output": "." * 9000 + "end"} for s, c in (("passed", 0), ("failed", 1))]}
+        with mock.patch.object(project, "matrix", return_value=report):
+            passed, failed = json.loads(self.ask("tools/call", name="run_tests")["result"]["content"][0]["text"])["results"]
+        self.assertEqual((passed["status"], len(passed["output"]), passed["output"][-3:]), ("passed", 2000, "end"))
+        self.assertEqual((failed["status"], failed["exit_code"], len(failed["output"])), ("failed", 1, 9003))
+        self.assertNotIn("digest", passed)
+
     def test_failures_are_reported_to_the_agent(self):
         for name, args in (("nope", {}), ("run_command", {}), ("run_command", {"environment": "missing", "command": "x"}), ("inspect_project", {"path": "/etc"})):
             with self.subTest(tool=name, args=args):

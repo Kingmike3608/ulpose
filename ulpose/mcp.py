@@ -12,10 +12,13 @@ from . import Error, __version__, envs, host, images, project
 from .envs import Env
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-INSTRUCTIONS = """Runs code on other operating systems in light, disposable environments.
-Typical use: host_info, then run_tests for a project, or create_environment + push_files + run_command for anything else.
+INSTRUCTIONS = """Runs code on other operating systems in light, disposable environments. To test a project, call run_tests right away: it picks
+the best way for each target and says if there is none. For anything else use create_environment, push_files and run_command.
 Every result has an `execution` field saying how it was obtained. Report it to the user: `compatibility-layer` means Wine, not real Windows,
 and `native` means a sandbox on this Mac, not a clean installation. Never present those as tests on the real or a clean OS."""
+# What an agent can act on. It reads each result again on every later step, so the rest would only cost tokens.
+REPORTED = ("os", "arch", "status", "reason", "exit_code", "signal", "timed_out", "out_of_memory", "seconds", "peak_mb", "execution", "note", "image",
+            "skipped_as_secrets", "command", "output")
 OS = Literal["linux", "windows", "macos"]
 Arch = Literal["arm64", "x86_64"]
 TOOLS = {}
@@ -53,7 +56,11 @@ def run_tests(path: str = ".", targets: list[str] = ["linux"], command: str = No
     """Test a project on one or more targets such as linux, linux/x86_64, windows or macos, each in a fresh environment, and report the results.
     Dependencies installed by `setup` are cached. Windows needs `command`. `image` is any OCI image such as node:lts-slim.
     `command` stops and fails at the first part that fails, even in a pipe. The report keeps the end of long output, so leave out `| tail`."""
-    return project.matrix(_host_path(path), targets, test=command, setup=setup, image=image, timeout=timeout)
+    results = project.matrix(_host_path(path), targets, test=command, setup=setup, image=image, timeout=timeout)["results"]
+    for r in results:
+        if r["status"] == "passed":
+            r["output"] = r["output"][-2000:]
+    return {"results": [{k: r[k] for k in REPORTED if r.get(k)} for r in results]}
 
 
 @tool
@@ -179,7 +186,10 @@ def handle(msg):
     elif method == "ping":
         reply["result"] = {}
     elif method == "tools/list":
-        reply["result"] = {"tools": [{"name": n, "description": inspect.cleandoc(f.__doc__), "inputSchema": _schema(f)} for n, f in TOOLS.items()]}
+        # Claude Code looks up a tool before its first use, which costs a round trip. The one that most sessions need is there from the start.
+        first = {"_meta": {"anthropic/alwaysLoad": True}}
+        reply["result"] = {"tools": [{"name": n, "description": inspect.cleandoc(f.__doc__), "inputSchema": _schema(f), **(first if f is run_tests else {})}
+                                     for n, f in TOOLS.items()]}
     elif method == "tools/call":
         try:
             reply["result"] = _call(params.get("name"), params.get("arguments") or {})

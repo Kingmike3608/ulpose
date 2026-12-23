@@ -60,7 +60,15 @@ Setup and test commands run with `set -eo pipefail`: the first part that fails s
 
 ## Let an AI agent use it
 
-The agent gets 15 tools: it can create environments, run commands, copy files, test projects, take screenshots, click, type, save snapshots and clean up. It can copy files only from and to the folder given with `--root`.
+An agent with a shell, such as Claude Code or Codex, only needs to know the command. Put this in the project's `CLAUDE.md` or `AGENTS.md`:
+
+```text
+To test on another operating system, run `ulpose test --os linux -- COMMAND` (or windows, macos) in the project folder. It copies the folder into a fresh environment, so it can follow your edits in the same command. `--image python:3.11-slim` picks a Linux image. The last lines say PASSED or FAILED and how it ran: compatibility-layer is Wine, not real Windows, and native is a sandbox on this Mac.
+```
+
+[Measured on a sample task](docs/BENCHMARKS.md#what-it-costs-an-agent), this took Claude no more tokens than not testing on Linux at all.
+
+The MCP server costs more tokens, but does more: its 15 tools also create environments that stay, copy files, take screenshots, click, type and save snapshots. It works for agents without a shell, or with a sandboxed one. It can copy files only from and to the folder given with `--root`, while an agent's own shell has the limits you set for it.
 
 ```sh
 claude mcp add ulpose -- ulpose mcp --root .          # Claude Code
