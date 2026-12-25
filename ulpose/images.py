@@ -197,7 +197,27 @@ def save(name, disk, meta):
     tmp = dest.with_suffix(".tmp")
     clone(disk, tmp)
     tmp.rename(dest)
-    dest.with_suffix(".json").write_text(json.dumps({**meta, "name": name, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
+    describe(name, meta)
+
+
+def describe(name, meta):
+    """Makes an image known by this name. On a Linux host this file is all there is here: Podman or Docker keep the content."""
+    tmp = path(name).with_suffix(".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps({**meta, "name": name, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
+    tmp.rename(path(name).with_suffix(".json"))  # atomic, because other processes may be reading it
+
+
+def remove(name):
+    """Deletes a local image, including what Podman or Docker keep for it."""
+    meta = info(name)
+    if shutil.which(meta.get("cli", "")):
+        kept = ("volume", meta["volume"]) if "volume" in meta else ("image", meta["container"])
+        subprocess.run([meta["cli"], kept[0], "rm", kept[1]], capture_output=True)
+        if subprocess.run([meta["cli"], kept[0], "inspect", kept[1]], capture_output=True).returncode == 0:
+            raise Error(f"image {name} is still in use by an environment")
+    path(name).unlink(missing_ok=True)
+    path(name).with_suffix(".json").unlink(missing_ok=True)
 
 
 def clone(src, dst):

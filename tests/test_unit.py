@@ -90,6 +90,45 @@ class Files(unittest.TestCase):
         with self.assertRaisesRegex(Error, "not valid JSON"):
             project.inspect(self.root)
 
+    def test_a_dockerfile_brings_its_own_dependencies(self):
+        self.write(**{"requirements.txt": "", "Dockerfile": "FROM python:3-slim"})
+        self.assertIn("setup", project.inspect(self.root)["targets"]["linux"])
+        self.assertEqual(project.inspect(self.root, "./Dockerfile")["targets"]["linux"], {"test": "python3 -m pytest"})
+        self.write(**{"ulpose.json": '{"linux": {"image": "./Dockerfile", "setup": "make"}}'})
+        targets = project.inspect(self.root)["targets"]
+        self.assertEqual(targets["linux"], {"test": "python3 -m pytest", "image": "./Dockerfile", "setup": "make"})
+        self.assertIn("venv", targets["macos"]["setup"])
+
+    def test_which_dockerfiles_are_refused(self):
+        self.write(**{"Dockerfile": "", ".env": "", "app__x": ""})
+        for path in ("./missing", "./.env", "./../Dockerfile", "./app/../../Dockerfile", "./app"):
+            with self.subTest(path=path), self.assertRaisesRegex(Error, "not one of the project's files"):
+                envs.built(self.root, path, "arm64")
+        for target, backend in (("macos", None), ("windows", None), ("linux", "remote:box")):
+            box = [{"name": "box", "target": "me@box", "os": "linux", "arch": "arm64"}]
+            with self.subTest(target=target), mock.patch.object(host, "detect", return_value=MAC), mock.patch.object(project, "remotes", return_value=box):
+                r = project.test(self.root, target, image="./Dockerfile", test="true", backend=backend)
+                self.assertEqual((r["status"], "only be used for Linux on this machine" in r["reason"]), ("error", True), r)
+
+    def test_what_leads_to_a_new_image(self):
+        self.write(Dockerfile="", x="1")
+        (self.root / "link").symlink_to("/dev/zero")  # must not be followed: reading it would never end
+        seen = [envs._fingerprint(self.root, ["Dockerfile", "link", "x"])]
+        for change in (lambda: None, lambda: self.write(x="2"), lambda: (self.root / "x").chmod(0o755), lambda: self.write(Dockerfile="FROM x"),
+                       lambda: ((self.root / "link").unlink(), (self.root / "link").symlink_to("/dev/null"))):
+            change()
+            seen.append(envs._fingerprint(self.root, ["Dockerfile", "link", "x"]))
+        self.assertEqual([a == b for a, b in zip(seen, seen[1:])], [True, False, False, False, False])
+
+    def test_no_two_projects_or_users_share_an_image(self):
+        self.write(Dockerfile="", other="")
+        about = {"key": envs._fingerprint(self.root, ["Dockerfile", "other"])}
+        with mock.patch.object(images, "saved", return_value=True), mock.patch.object(images, "info", return_value=about):
+            names = [envs.built(self.root, *x) for x in (("./Dockerfile", "arm64"), ("./Dockerfile", "x86_64"), ("./other", "arm64"))]
+            with mock.patch.object(envs, "HOME", Path("/home/someone/.ulpose")):
+                names.append(envs.built(self.root, "./Dockerfile", "arm64"))
+        self.assertEqual(len(set(names)), 4, names)
+
     def test_a_project_cannot_ask_for_access_to_the_host(self):
         for config in ({"linux": {"mount": "/:rw"}}, {"windows": {"backend": "remote:prod"}}, {"linux": {"name": "x"}}, {"linux": "x"}, {"beos": {}}, []):
             self.write(**{"ulpose.json": json.dumps(config)})
@@ -135,6 +174,25 @@ class Parsing(unittest.TestCase):
             _, *options, _ = envs.MicroVM({"name": "x", "idle": 0}).argv("true")
         parsed = subprocess.run(["ssh", "-G", *options], capture_output=True, text=True)
         self.assertIn("\ncontrolpath /a b/envs/x/cm\n", parsed.stdout, parsed.stderr)
+
+    def test_removing_an_image_also_removes_what_a_container_engine_keeps(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(images, "HOME", Path(home)), mock.patch.object(shutil, "which", bool):
+            images.describe("one", {"cli": "podman", "container": "localhost/ulpose/one"})
+            images.describe("one-layers", {"cli": "podman", "container": "localhost/ulpose/buildah", "volume": "ulpose-one"})
+            with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)), self.assertRaisesRegex(Error, "in use"):
+                images.remove("one")  # Podman still finds it afterwards
+            self.assertTrue(images.saved("one"))
+            with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run:
+                images.remove("one")
+                images.remove("one-layers")
+            self.assertEqual([c.args[0][1:] for c in run.call_args_list if "rm" in c.args[0]], [["image", "rm", "localhost/ulpose/one"], ["volume", "rm", "ulpose-one"]])
+            self.assertEqual(images.available(), [])
+
+    def test_a_build_step_cannot_open_every_kind_of_socket(self):
+        def refused(family):
+            return any(family & a["value"] == a["valueTwo"] for r in envs.SECCOMP["syscalls"] for a in r.get("args", []))
+        self.assertEqual([n for n in range(50) if refused(n)], list(envs.FORBIDDEN_SOCKETS))
+        self.assertTrue(refused(40 + (1 << 32)))  # the kernel takes this for 40
 
     def test_output_is_bounded(self):
         c = envs._Capture(io.BufferedReader(io.BytesIO(b"start" + b"x" * 1_000_000 + b"end")), 1000)

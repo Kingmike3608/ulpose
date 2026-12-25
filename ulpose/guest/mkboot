@@ -15,13 +15,13 @@ apk add --no-progress -q patchelf squashfs-tools
 # Tools image: a self-contained Alpine userland that runs inside any distribution under /.ulpose.
 T=/tools; mkdir -p $T/bin $T/bb $T/lib $T/etc /agent/etc/apk
 cp -a /etc/apk/keys /etc/apk/repositories /agent/etc/apk/
-apk add --no-progress -q --root /agent --initdb busybox-static dropbear socat tar e2fsprogs e2fsprogs-extra
+apk add --no-progress -q --root /agent --initdb busybox-static dropbear socat tar e2fsprogs e2fsprogs-extra setpriv
 cp /agent/bin/busybox.static $T/bin/busybox
 for a in $($T/bin/busybox --list); do ln -s ../bin/busybox $T/bb/$a; done
 cp -L /agent/lib/ld-musl-*.so.1 $T/lib/
 LD=$(basename $T/lib/ld-musl-*)
 ln -s $T /.ulpose
-for b in dropbear dropbearkey socat tar mke2fs resize2fs; do
+for b in dropbear dropbearkey socat tar mke2fs resize2fs setpriv; do
   bin=$(cd /agent && find . -path "*bin/$b" | head -1)
   cp -L "/agent/$bin" $T/bin/$b
   for so in $(chroot /agent /lib/$LD --list "${bin#.}" | sed -n 's/.*=> \([^ ]*\) .*/\1/p'); do cp -L "/agent$so" $T/lib/; done

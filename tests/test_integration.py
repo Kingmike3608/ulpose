@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ulpose import Error, host, images, project
-from ulpose.envs import HOME, Env, collect_garbage, prepared, set_remote
+from ulpose.envs import HOME, Env, built, collect_garbage, prepared, set_remote
 
 ALPINE = {"image": "alpine:3.22", "profile": "minimal"}
 MAC = sys.platform == "darwin"
@@ -363,6 +363,39 @@ class Projects(Case):
         self.assertEqual(project.test(self.dir, "linux")["status"], "error")
 
 
+class Dockerfiles(Case):
+    DOCKERFILE = """FROM alpine:3.22
+ENV GREETING="good  morning"
+WORKDIR /srv/app
+RUN adduser -D tester && cat /proc/sys/kernel/random/uuid > /step
+COPY . .
+RUN printf + >> code
+USER tester
+"""
+    CHECK = r"""echo "$GREETING|$PWD|$(id -u):$(id -g)|$HOME|$(ls .env check.sh code 2>/dev/null | tr '\n' ' ')|$(cat code)|$(cat /step)"; echo seen > /dev/stderr"""
+
+    def test_a_project_runs_in_the_image_that_it_describes(self):
+        for name, text in {"Dockerfile": self.DOCKERFILE, "check.sh": self.CHECK, ".dockerignore": "check.sh", ".env": "SECRET=1", "code": "one",
+                           "ulpose.json": '{"linux": {"image": "./Dockerfile", "test": "sh check.sh"}}'}.items():
+            (self.dir / name).write_text(text)
+        image = built(self.dir, "./Dockerfile", host.detect()["arch"])
+        self.addCleanup(images.remove, image)
+        self.addCleanup(images.remove, f"{image}-layers")
+        r = project.test(self.dir)
+        self.assertEqual((r["status"], r.get("image")), ("passed", "./Dockerfile"), r)
+        self.assertLess(r["prepare_seconds"], 0.5)  # the image was there already
+        seen, line = sorted(r["output"].splitlines(), key=len)  # stdout and stderr can arrive in any order
+        *found, step = line.split("|")
+        self.assertEqual((seen, found), ("seen", ["good  morning", "/srv/app", "1000:1000", "/home/tester", "check.sh code ", "one+"]))
+        (self.dir / "code").write_text("two")
+        (self.dir / "Dockerfile").write_text(self.DOCKERFILE + "USER 1234\n")
+        r = project.test(self.dir)
+        self.assertIn(f"good  morning|/srv/app|1234:0|/|check.sh code |two+|{step}\n", r.get("output", ""), r)  # RUN did not run again
+        (self.dir / "Dockerfile").write_text(self.DOCKERFILE + "RUN echo the reason; exit 7\n")
+        r = project.test(self.dir)
+        self.assertEqual((r["status"], "the reason" in r["reason"], r.get("exit_code")), ("error", True, None), r)
+
+
 @unittest.skipUnless(os.environ.get("ULPOSE_TEST_REMOTE"), "set ULPOSE_TEST_REMOTE to the user@host of a Linux machine with this one's architecture")
 class Remote(Case):
     def test_everything(self):
@@ -392,7 +425,7 @@ class LinuxHost(Case):
 podman catatonit netavark aardvark-dns nftables docker.io docker-cli tini iptables openssh-client openssh-server >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519 && cp /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys && ssh-keygen -A
 sed 's/^/127.0.0.1 /' /etc/ssh/ssh_host_ed25519_key.pub > /root/.ssh/known_hosts"""
-    CONTAINER_TESTS = "Linux Lifecycle.test_snapshots_are_independent Lifecycle.test_no_network Lifecycle.test_mounts Lifecycle.test_many_at_once"
+    CONTAINER_TESTS = "Linux Lifecycle.test_snapshots_are_independent Lifecycle.test_no_network Lifecycle.test_mounts Lifecycle.test_many_at_once Dockerfiles"
 
     def check(self, prepare, tests, count):
         env = self.new(image=prepared("cache-linux-host-tests", "debian:trixie-slim", "arm64", self.SETUP), profile="full")
@@ -403,10 +436,10 @@ sed 's/^/127.0.0.1 /' /etc/ssh/ssh_host_ed25519_key.pub > /root/.ssh/known_hosts
         self.assertNotIn("skipped", r["output"])
 
     def test_podman(self):
-        self.check("", self.CONTAINER_TESTS, 14)
+        self.check("", self.CONTAINER_TESTS, 15)
 
     def test_docker(self):
-        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 14)
+        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 15)
 
     def test_ssh(self):
         self.check("mkdir -p /run/sshd; /usr/sbin/sshd; export ULPOSE_TEST_REMOTE=root@127.0.0.1", "Remote", 1)
