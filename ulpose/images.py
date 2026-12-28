@@ -170,7 +170,9 @@ class Registry:
 
 
 def slug(ref, arch):
-    return re.sub(r"[^a-z0-9.]+", "-", f"{ref}-{arch}".lower()).strip("-")[:80]
+    """Local name for ref. It ends in a checksum, because different references can look the same once simplified and cut short."""
+    name = re.sub(r"[^a-z0-9.]+", "-", f"{ref}-{arch}".lower()).strip("-")
+    return f"{name[:63]}-{hashlib.sha256(f'{ref} {arch}'.encode()).hexdigest()[:16]}"
 
 
 def path(name):
@@ -219,12 +221,15 @@ def ensure(ref, arch):
         reg = Registry(ref)
         reg.login()
         man, digest = reg.manifest(reg.want)
+        oci = {"arm64": "arm64", "x86_64": "amd64"}[arch]
         if man.get("mediaType") in Registry.INDEX or "manifests" in man:
-            oci = {"arm64": "arm64", "x86_64": "amd64"}[arch]
             match = [m["digest"] for m in man["manifests"] if m["platform"]["os"] == "linux" and m["platform"]["architecture"] == oci]
-            if not match:
-                raise Error(f"{ref} has no linux/{oci} variant")
-            man, _ = reg.manifest(match[0])
+            if match:
+                man, _ = reg.manifest(match[0])
+        else:  # a reference can also name the image for one processor type
+            match = json.loads(reg.blob(man["config"]["digest"]).read_bytes()).get("architecture") == oci
+        if not match:
+            raise Error(f"{ref} has no linux/{oci} variant")
         bad = [x["mediaType"] for x in man["layers"] if not x["mediaType"].endswith(("gzip", "+gzip"))]
         if bad:
             raise Error(f"{ref} uses unsupported layer type {bad[0]}")

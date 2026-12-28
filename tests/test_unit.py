@@ -119,6 +119,21 @@ class Parsing(unittest.TestCase):
             with self.assertRaises(Error):
                 images.Registry(ref)
 
+    def test_every_image_has_a_name_of_its_own(self):
+        refs = ("alpine:3.22@sha256:" + "a" * 64, "alpine:3.22@sha256:" + "a" * 63 + "b", "acme/web:1", "acme-web:1", "acme/web:v1", "acme/web:V1")
+        names = [images.slug(ref, arch) for ref in refs for arch in ("arm64", "x86_64")]
+        self.assertEqual(len(set(names)), len(names), names)
+        self.assertTrue(all(envs.IMAGE.fullmatch(n) for n in names), names)
+
+    def test_an_image_for_another_processor_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "config"
+            config.write_text('{"architecture": "arm64"}')
+            found = {"config": {"digest": "sha256:1"}, "layers": []}, "sha256:2"  # not a list of images to choose from
+            with mock.patch.multiple(images.Registry, login=mock.DEFAULT, manifest=mock.Mock(return_value=found), blob=mock.Mock(return_value=config)), \
+                 mock.patch.object(images, "boot_assets", side_effect=AssertionError("accepted")), self.assertRaisesRegex(Error, "no linux/amd64"):
+                images.ensure("alpine@sha256:" + "a" * 64, "x86_64")
+
     def test_a_stuck_image_builder_shows_what_it_said_last(self):
         stuck = mock.Mock(**{"wait.side_effect": subprocess.TimeoutExpired("vm", 9)})
         with tempfile.TemporaryDirectory() as d, mock.patch.object(vm, "spawn", return_value=stuck):
