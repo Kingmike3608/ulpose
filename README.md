@@ -12,7 +12,7 @@ On an Apple silicon Mac:
 |---|---|---|
 | Linux, arm64 | One small virtual machine per environment | It works on that Linux distribution |
 | Linux, x86_64 | The same, with programs translated by Rosetta | The same, though timing and low-level CPU features differ |
-| Windows, x86_64 | Wine inside a Linux virtual machine, 64-bit programs only | It works in Wine. **This is not real Windows** |
+| Windows, x86_64 | Wine inside a Linux virtual machine. 32-bit programs work too, but run slower | It works in Wine. **This is not real Windows** |
 | macOS | Sandboxed processes on your own Mac | It works on your Mac. This is not a clean installation |
 
 Virtual machines with real Windows or a clean macOS are not built. For those, connect a real machine over SSH.
@@ -54,9 +54,13 @@ To adjust this, add an `ulpose.json` to the project:
 }
 ```
 
-Possible settings are `test`, `setup`, `image`, `arch`, `profile`, `net`, `disk_gb` and `real`. An empty `setup` skips the detected one.
+Possible settings are `test`, `setup`, `image`, `arch`, `profile`, `net`, `disk_gb` and `real`. An empty `setup` skips the detected one. Only virtual machines have a disk limit, so `disk_gb` is refused for everything except Linux and Windows targets on a Mac.
 
 Setup and test commands run with `set -eo pipefail`: the first part that fails stops the command and fails the test, so `pytest | tail` fails when pytest does. `cmd` on Windows has nothing like it, so parts of a Windows command must be joined with `&&`.
+
+To test in the image that the project's own `Dockerfile` describes, set `"image": "./Dockerfile"` for `linux`, or use `--image ./Dockerfile`. Commands then run as the file's `USER`, in its `WORKDIR` (or `/work`) and with its `ENV`. The detected setup is skipped, and project files that the image lacks are added before the test. ULPOSE builds the image inside an environment, keeps it, and repeats only the steps that a change affects. If a step fails, the result is an error with that step's output, not a failed test.
+
+The build gets the same files as a test: no `.git` folder, nothing that Git ignores and no likely secrets. The last stage counts and must contain a shell; its `ENTRYPOINT` and `CMD` are not used. Build arguments and build secrets are not supported. After `ulpose prune`, the next build downloads the current base image.
 
 ## Let an AI agent use it
 
@@ -133,7 +137,7 @@ This uses your own SSH keys and settings. It works with Linux machines. Windows 
 
 Virtual machines have their own kernel and see none of your files unless you mount them. The macOS sandbox and containers are weaker, so run code you do not trust on a Linux or Windows target on a Mac.
 
-With the network on, which is the default, an environment can also reach your local network and services on your Mac that listen on all interfaces. [More about security](docs/ARCHITECTURE.md#security)
+With the network on, which is the default, an environment can also reach your local network and services on your Mac that listen on all interfaces. The macOS sandbox even reaches those that only your Mac itself can use, such as a local database. [More about security](docs/ARCHITECTURE.md#security)
 
 ## Develop
 
@@ -142,3 +146,7 @@ python3 -m unittest tests.test_unit                   # fast, no environments
 python3 -m unittest tests.test_integration            # real environments, a few minutes
 ulpose bench
 ```
+
+## Licence
+
+[MIT](LICENSE). The systems and programs that ULPOSE downloads have their own licences.

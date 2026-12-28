@@ -170,7 +170,9 @@ class Registry:
 
 
 def slug(ref, arch):
-    return re.sub(r"[^a-z0-9.]+", "-", f"{ref}-{arch}".lower()).strip("-")[:80]
+    """Local name for ref. It ends in a checksum, because different references can look the same once simplified and cut short."""
+    name = re.sub(r"[^a-z0-9.]+", "-", f"{ref}-{arch}".lower()).strip("-")
+    return f"{name[:63]}-{hashlib.sha256(f'{ref} {arch}'.encode()).hexdigest()[:16]}"
 
 
 def path(name):
@@ -197,7 +199,27 @@ def save(name, disk, meta):
     tmp = dest.with_suffix(".tmp")
     clone(disk, tmp)
     tmp.rename(dest)
-    dest.with_suffix(".json").write_text(json.dumps({**meta, "name": name, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
+    describe(name, meta)
+
+
+def describe(name, meta):
+    """Makes an image known by this name. On a Linux host this file is all there is here: Podman or Docker keep the content."""
+    tmp = path(name).with_suffix(".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps({**meta, "name": name, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
+    tmp.rename(path(name).with_suffix(".json"))  # atomic, because other processes may be reading it
+
+
+def remove(name):
+    """Deletes a local image, including what Podman or Docker keep for it."""
+    meta = info(name)
+    if shutil.which(meta.get("cli", "")):
+        kept = ("volume", meta["volume"]) if "volume" in meta else ("image", meta["container"])
+        subprocess.run([meta["cli"], kept[0], "rm", kept[1]], capture_output=True)
+        if subprocess.run([meta["cli"], kept[0], "inspect", kept[1]], capture_output=True).returncode == 0:
+            raise Error(f"image {name} is still in use by an environment")
+    path(name).unlink(missing_ok=True)
+    path(name).with_suffix(".json").unlink(missing_ok=True)
 
 
 def clone(src, dst):
@@ -219,12 +241,15 @@ def ensure(ref, arch):
         reg = Registry(ref)
         reg.login()
         man, digest = reg.manifest(reg.want)
+        oci = {"arm64": "arm64", "x86_64": "amd64"}[arch]
         if man.get("mediaType") in Registry.INDEX or "manifests" in man:
-            oci = {"arm64": "arm64", "x86_64": "amd64"}[arch]
             match = [m["digest"] for m in man["manifests"] if m["platform"]["os"] == "linux" and m["platform"]["architecture"] == oci]
-            if not match:
-                raise Error(f"{ref} has no linux/{oci} variant")
-            man, _ = reg.manifest(match[0])
+            if match:
+                man, _ = reg.manifest(match[0])
+        else:  # a reference can also name the image for one processor type
+            match = json.loads(reg.blob(man["config"]["digest"]).read_bytes()).get("architecture") == oci
+        if not match:
+            raise Error(f"{ref} has no linux/{oci} variant")
         bad = [x["mediaType"] for x in man["layers"] if not x["mediaType"].endswith(("gzip", "+gzip"))]
         if bad:
             raise Error(f"{ref} uses unsupported layer type {bad[0]}")
@@ -241,7 +266,8 @@ def ensure(ref, arch):
                 f.truncate(DISK_GB << 30)
             vm.configure(tmp, kernel=boot / "Image", initrd=boot / "initrd",
                          disks=[(tmp / "disk.img", False), (boot / "tools.img", True)], cpus=4, memory_mb=1024,
-                         guest_env={"U_BUILD": 1}, shares=[("in", tmp / "in", True)])
+                         guest_env={"U_BUILD": 1, "oops": "panic"},  # after a kernel error, start over instead of hanging
+                         shares=[("in", tmp / "in", True)])
             vm.run_to_completion(tmp, 600)
             save(name, tmp / "disk.img", {"ref": ref, "digest": digest, "arch": arch, "env": conf.get("Env") or [],
                                           "workdir": conf.get("WorkingDir") or "/", "parent": None})

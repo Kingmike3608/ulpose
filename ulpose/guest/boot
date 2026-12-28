@@ -4,6 +4,7 @@ mount -t tmpfs -o mode=755,nosuid,nodev run /run
 mkdir -p /dev/pts /dev/shm
 mount -t devpts -o mode=620,ptmxmode=666 devpts /dev/pts
 mount -t tmpfs -o nosuid,nodev shm /dev/shm
+ln -s /proc/self/fd /dev/fd; ln -s fd/0 /dev/stdin; ln -s fd/1 /dev/stdout; ln -s fd/2 /dev/stderr  # udev would make these
 # Commands share a budget that keeps 64 MB back for the kernel and the control channel. Without it, a program that fills
 # the memory leaves the guest busy evicting and reloading its own code, and nothing can get through to stop the program.
 mount -t cgroup2 cgroup /sys/fs/cgroup && cd /sys/fs/cgroup && echo '+cpu +memory +pids' > cgroup.subtree_control
@@ -21,8 +22,10 @@ if [ -n "$U_ROSETTA" ]; then
   modprobe -a virtiofs binfmt_misc
   mkdir -p /run/rosetta && mount -t virtiofs rosetta /run/rosetta
   mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-  # Match x86-64 ELF executables; F keeps the interpreter open so it also works in chroots and containers.
-  printf '%s' ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/run/rosetta/rosetta:OCF' > /proc/sys/fs/binfmt_misc/register
+  # Match x86 ELF executables; F keeps the interpreter open so it also works in chroots and containers.
+  elf() { printf '%s' ":$1:M::\x7fELF\x0$2\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x$3\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:$4:OCF" > /proc/sys/fs/binfmt_misc/register; }
+  elf rosetta 2 3e /run/rosetta/rosetta
+  elf qemu 1 03 /.ulpose/bin/qemu-i386  # Rosetta runs no 32-bit code
 fi
 if [ -n "$U_MOUNT" ]; then
   modprobe virtiofs

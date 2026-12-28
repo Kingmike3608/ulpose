@@ -16,7 +16,7 @@ Times are medians of 3 runs, in milliseconds.
 | Windows x86_64 (Wine) | 35 | 2930 | 519 | 440 | 1.6 | 1.2 | 326 | 2608 | 1737 | 1586 |
 | macOS sandbox | 14 | 45 | 25 | - | 0 | - | - | - | - | - |
 | Conventional Debian VM, for comparison | 27 | 2144 | 6.6 | 243 | 8.5 | 1.2 | 890 | 1734 | 1268 | 877 |
-| Container, Alpine (inside a Linux environment) | 436 | 536 | 97 | 0.3 | - | - | 74 | 135 | - | - |
+| Container, Alpine (inside a Linux environment) | 436 | 536 | 97 | 0.6 | - | - | 74 | 135 | - | - |
 
 - **create to first command** starts with nothing but the downloaded image, and ends when the first command has finished.
 - **command** is the time for one more command that does nothing.
@@ -24,27 +24,28 @@ Times are medians of 3 runs, in milliseconds.
 - **disk** is what the environment adds to its image.
 - **suspend** keeps programs running where they were. After resuming, a virtual machine uses all of its memory limit. Both times depend on how busy the SSD is: five more runs of the Debian environment gave medians of 1.1 and 0.7 seconds.
 - **Conventional Debian VM** has its own kernel, systemd and OpenSSH, as a normal installation would. It uses the same hypervisor, and starts from a copy-on-write disk as well.
-- **Container** ran in Podman inside a Linux environment, because a Mac needs a VM for containers anyway. Its memory leaves out Podman and that VM, so do not compare it with the others.
+- **Container** ran in Podman inside a Linux environment, because a Mac needs a VM for containers anyway. Its memory leaves out Podman and that VM, so do not compare it with the others. It was measured again on 2026-12-24, after idle containers had learned to shut down: 0.6 MB instead of 0.3 MB, while the times stayed the same.
 
 ## Speed of programs
 
-The same Go program for every target. Times are medians of 5 runs, in milliseconds.
+The same Go program for every target. Times are medians of 5 runs, in milliseconds. Measured again on 2026-12-25, when 32-bit programs were added.
 
 | Where | allocate | compute | disk | spawn | peak MB | peak MB on this Mac |
 |---|---:|---:|---:|---:|---:|---:|
-| this Mac, no environment | 164 | 435 | 237 | 168 | - | - |
-| macOS sandbox | 163 | 421 | 282 | 161 | - | - |
-| Linux arm64 | 236 | 427 | 318 | 31 | 215 | 483 |
-| Linux x86_64 (Rosetta) | 318 | 436 | 258 | 1313 | 286 | 609 |
-| Windows x86_64 (Wine and Rosetta) | 296 | 456 | 211 | 7098 | 363 | 837 |
+| this Mac, no environment | 117 | 246 | 232 | 99 | - | - |
+| macOS sandbox | 115 | 246 | 160 | 99 | - | - |
+| Linux arm64 | 141 | 247 | 193 | 19 | 279 | 603 |
+| Linux x86_64 (Rosetta) | 194 | 248 | 193 | 774 | 285 | 649 |
+| Windows x86_64 (Wine and Rosetta) | 213 | 254 | 232 | 4250 | 362 | 857 |
+| Windows, 32-bit (Wine and QEMU) | 1072 | 819 | 272 | 8050 | 376 | 858 |
 
 `allocate` creates 1.5 million small objects. `compute` multiplies matrices and hashes. `disk` writes 200 MB, waits until it is stored, and reads it back. `spawn` starts 50 processes one after the other.
 
-Calculations run at nearly full speed everywhere. Creating many objects takes 1.4 to 1.9 times as long as on the Mac itself. Starting processes is slow under Rosetta and very slow under Wine, so test suites that start many small programs take longest there.
+Calculations of 64-bit programs run at nearly full speed everywhere. Creating many objects takes them 1.2 to 1.8 times as long as on the Mac itself. In 32-bit programs, calculations take 3 times and creating objects 5 times as long as in 64-bit ones. Starting processes is slow under Rosetta and very slow under Wine, so test suites that start many small programs take longest there.
 
 ## Size of images
 
-In MB, stored once and shared by all environments that use them: Alpine 16 · Debian 113 · Debian for x86_64 92 · Python 166 · Node 292 · Go 314 · Windows, with Wine 1058.
+In MB, stored once and shared by all environments that use them: Alpine 16 · Debian 113 · Debian for x86_64 92 · Python 166 · Node 292 · Go 314 · Windows, with Wine 1687.
 
 ## What it costs an agent
 

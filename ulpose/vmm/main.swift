@@ -37,10 +37,11 @@ func makeConfiguration(_ c: Config, _ dir: URL) throws -> VZVirtualMachineConfig
     v.platform = platform
 
     v.storageDevices = try c.disks.map {
+        // .automatic sometimes turned parts of the guest's memory into zeros: 15 of 41 image builds went wrong, and none with .cached.
         // .fsync keeps ext4 barriers honest without paying for F_FULLFSYNC on every flush.
         VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(
             url: URL(fileURLWithPath: $0.path), readOnly: $0.readOnly,
-            cachingMode: .automatic, synchronizationMode: .fsync))
+            cachingMode: .cached, synchronizationMode: .fsync))
     }
     v.directorySharingDevices = c.shares.map {
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: $0.tag)
@@ -143,9 +144,9 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
     func start() {
         if FileManager.default.fileExists(atPath: state.path) {
             vm.restoreMachineStateFrom(url: state) { err in
+                if let err { fail("restore failed: \(err)") }  // nothing has run, so the state still fits the disk: it stays for another try
                 // A saved state matches the disk only once; a second restore would corrupt it.
                 try? FileManager.default.removeItem(at: self.state)
-                if let err { fail("restore failed: \(err)") }
                 self.vm.resume { if case .failure(let e) = $0 { fail("resume failed: \(e)") } }
             }
         } else {
@@ -170,6 +171,7 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
     var sock: VZVirtioSocketDevice { vm.socketDevices[0] as! VZVirtioSocketDevice }
 
     func connectGuest(_ client: Int32, port: UInt32 = 22, until deadline: Date = Date() + 30) {
+        idleSince = Date()  // a slow start is not idle time: this runs again and again until the guest answers
         guard vm.state == .running else {
             if Date() > deadline { close(client); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.005) { self.connectGuest(client, port: port, until: deadline) }

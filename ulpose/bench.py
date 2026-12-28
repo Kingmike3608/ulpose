@@ -89,14 +89,15 @@ def speed():
         with Env.create(image="golang:1-alpine", temp=True) as env:
             env.push(PKG / "bench.go")
             r = env.run("mkdir out && " + " && ".join(f"GOOS={o} GOARCH={a} go build -o out/{o}-{a}.exe bench.go" for o, a in (
-                ("darwin", "arm64"), ("linux", "arm64"), ("linux", "amd64"), ("windows", "amd64"))))
+                ("darwin", "arm64"), ("linux", "arm64"), ("linux", "amd64"), ("windows", "amd64"), ("windows", "386"))))
             if r["exit_code"]:
                 raise Error(r["output"])
             env.pull("out", tmp)
         out["this Mac, no environment"] = json.loads(subprocess.check_output([tmp / "out/darwin-arm64.exe"], cwd=tmp))
         for label, options, exe in (("macOS sandbox", {"os": "macos"}, "darwin-arm64"), ("Linux arm64", {"image": "alpine:3.22"}, "linux-arm64"),
                                     ("Linux x86_64 (Rosetta)", {"image": "debian:trixie-slim", "arch": "x86_64"}, "linux-amd64"),
-                                    ("Windows x86_64 (Wine and Rosetta)", {"os": "windows"}, "windows-amd64")):
+                                    ("Windows x86_64 (Wine and Rosetta)", {"os": "windows"}, "windows-amd64"),
+                                    ("Windows, 32-bit (Wine and QEMU)", {"os": "windows"}, "windows-386")):
             with Env.create(**options, profile="full", temp=True) as env:
                 env.push(tmp / "out" / f"{exe}.exe")
                 r = env.run(f"{'' if env.meta['os'] == 'windows' else './'}{exe}.exe")

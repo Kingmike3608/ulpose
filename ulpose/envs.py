@@ -1,5 +1,6 @@
 """Environment lifecycle. A backend only starts, stops and runs a shell script; everything else is built on that."""
 import ctypes
+import errno
 import fnmatch
 import hashlib
 import io
@@ -11,11 +12,13 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from . import Error, host, images, vm
@@ -36,26 +39,40 @@ GUI_PACKAGES = "xvfb xdotool scrot"
 TEMPLATES = {  # images made by running a setup script on top of another image
     # Wine reloads %ds and %es (8e d8 8e c0) whenever it leaves a signal handler. 64-bit code ignores both, but Rosetta
     # aborts on the load, which would kill every program that catches an access violation or pauses a thread, as garbage
-    # collectors do. A no-op of the same length replaces it. Rosetta cannot run 32-bit code at all, so those files go too.
+    # collectors do. A no-op of the same length replaces it. Rosetta cannot run 32-bit code at all. So 32-bit programs get
+    # Wine's 32-bit build, whose processes run in QEMU, and the files that run them inside 64-bit processes go.
+    # QEMU before 11.2 gives every crash the number -1 (bugs.launchpad.net/bugs/1913913), which Wine takes for an illegal
+    # instruction. The second patch gets the number from the error code: 14, a page fault, if bit 2 is set, otherwise 13.
+    # It also takes every arithmetic error for a division by zero, the only one that QEMU raises.
+    # shortcut: illegal instructions show as access violations, drop the patch when Alpine has QEMU 11.2
     "wine": {"base": "debian:trixie-slim", "arch": "x86_64", "setup": rf"""
 set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq; apt-get install -y -qq --no-install-recommends wine wine64 xauth fonts-liberation ca-certificates binutils {GUI_PACKAGES} >/dev/null
+export DEBIAN_FRONTEND=noninteractive WINELOADER=/usr/lib/wine/wine64; wine32=
+if [ -e /run/rosetta ]; then dpkg --add-architecture i386; wine32=wine32:i386; fi
+apt-get update -qq; apt-get install -y -qq --no-install-recommends wine wine64 $wine32 xauth fonts-liberation ca-certificates binutils {GUI_PACKAGES} >/dev/null
 cd /usr/lib/x86_64-linux-gnu/wine
 if [ -e /run/rosetta ]; then
   rm -rf i386-windows
   LC_ALL=C sed -i 's/\x8e\xd8\x8e\xc0/\x0f\x1f\x40\x00/g' x86_64-unix/ntdll.so
+  perl -0777 -pi -e 's/\x8b([\x40-\x47])\x44\x83\xf8\x13\x77.(\x8b.{{6}}\x01.\xff.)\x8d\x76\x00/\x8b$1\x48\xc1\xe8\x02\x83\xe0\x01\x04\x0d$2/s;
+    s/\x8b[\x40-\x47]\x44(?=\x83\xf8\x10)/\x6a\x00\x58/' ../../i386-linux-gnu/wine/i386-unix/ntdll.so
 fi
-find . -path '*-windows/*' -name '*.*' ! -name '*.tlb' ! -name '*.msstyles' -exec strip --strip-debug {{}} + 2>/dev/null || true
+find /usr/lib/*/wine -path '*-windows/*' -name '*.*' ! -name '*.tlb' ! -name '*.msstyles' -exec strip --strip-debug {{}} + 2>/dev/null || true
 apt-get purge -y -qq --autoremove binutils >/dev/null; rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 wineboot -i; wineserver -w
 # Drivers for hardware that no environment has, and services that programs can still start: together 80 MB.
 rm -f x86_64-*/wine{{bus,usb,bth}}.* /root/.wine/drive_c/windows/system32/drivers/wine{{bus,usb,bth}}.sys
-for s in PlugPlay Eventlog; do wine reg add 'HKLM\System\CurrentControlSet\Services\'$s /v Start /t REG_DWORD /d 3 /f; done
-wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f  # a crash must not wait for a click
-wine cmd /c ver 2>&1 | tee /tmp/ver; wineserver -k || true
+for s in PlugPlay Eventlog; do $WINELOADER reg add 'HKLM\System\CurrentControlSet\Services\'$s /v Start /t REG_DWORD /d 3 /f; done
+$WINELOADER reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f  # a crash must not wait for a click
+$WINELOADER reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d x11,null /f  # without a display, windows are invisible instead of an error
+$WINELOADER cmd /c ver 2>&1 | tee /tmp/ver; wineserver -k || true
 grep -q Windows /tmp/ver; ! grep 'rosetta error' /tmp/ver"""},
+    # Builds the image that a project's Dockerfile describes. In a container it creates a user namespace, with these IDs.
+    "buildah": {"base": "alpine:3.22", "arch": None, "setup": "apk add -q --no-cache buildah netavark && echo root:1:65535 | tee /etc/subuid > /etc/subgid"},
 }
+# Writes the files of the image r, which Buildah has just built, after a check that its user can run commands in it.
+EXPORT = """mkdir -p /one && printf 'FROM r\\nRUN ["/bin/sh", "-c", "true"]\\n' > /one/Dockerfile
+%s --pull=never -q -o %s /one"""
 WINE_ENV = {"WINEDEBUG": "-all", "WINELOADER": "/usr/lib/wine/wine64", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run", "LC_ALL": "C.UTF-8"}
 WINE_EXPORT = "export " + " ".join(f"{k}={v}" for k, v in WINE_ENV.items())
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "target", ".build"}
@@ -87,6 +104,7 @@ class Env:
     """One environment. Use Env.create() or Env.get(); as a context manager a temporary one destroys itself."""
     tar = "tar"
     scratch = "/tmp"
+    claim = None
 
     def __init__(self, meta):
         self.meta, self.name, self.dir = meta, meta["name"], HOME / "envs" / meta["name"]
@@ -95,7 +113,8 @@ class Env:
 
     @staticmethod
     def create(os="linux", arch=None, image=None, profile="standard", net=True, name=None, mount=None, temp=False,
-               idle=900, backend=None, real=False, disk_gb=None, nested=False):
+               idle=900, backend=None, real=False, disk_gb=None, nested=False, build=None):
+        """`build` prepares the environment for making the image of this name, see built()."""
         collect_garbage()
         h = host.detect()
         arch = arch or host.default_arch(h, os)
@@ -108,16 +127,21 @@ class Env:
         env = BACKENDS[route["backend"].split(":")[0]]({
             "name": name, "os": os, "arch": arch, "image": image or DEFAULT_IMAGE.get(os), "profile": profile, "net": net,
             "temp": temp, "idle": idle, "backend": route["backend"], "execution": route["execution"], "note": route["note"],
-            "workdir": "/work", "created": time.time()})
+            "workdir": "/work", "created": time.time(), **({"build": build} if build else {})})
         try:
             env.dir.mkdir(parents=True)
         except FileExistsError:
             raise Error(f"environment {name} already exists") from None
         try:
+            if temp:
+                with suppress(ImportError, OSError):  # Windows and some network drives have no such locks
+                    env._claim()
+                    env.meta["claimed"] = True  # see collect_garbage
             env._create(h, mount=mount, disk_gb=disk_gb, nested=nested)
             env._save()
         except BaseException:
             shutil.rmtree(env.dir, ignore_errors=True)
+            env._release()
             raise
         audit("create", name, **{k: env.meta[k] for k in ("os", "arch", "image", "backend", "net")}, mount=mount)
         return env
@@ -155,7 +179,23 @@ class Env:
     def _save(self):
         tmp = self.dir / "env.json.tmp"
         tmp.write_text(json.dumps(self.meta, indent=1))
-        tmp.rename(self.dir / "env.json")  # atomic, because other processes list environments at any time
+        tmp.replace(self.dir / "env.json")  # atomic, because other processes list environments at any time
+
+    def _claim(self, alone=False):
+        """Locks the folder until this process ends, however that happens. Locking it alone fails while another owner lives."""
+        import fcntl  # POSIX only, see vm.lock
+
+        self.claim = os.open(self.dir, os.O_RDONLY)
+        try:
+            fcntl.flock(self.claim, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except OSError:
+            self._release()
+            raise
+
+    def _release(self):
+        if self.claim is not None:
+            os.close(self.claim)
+            self.claim = None
 
     def __enter__(self):
         return self
@@ -209,6 +249,23 @@ class Env:
     def _prologue(self, run_id):
         return ""
 
+    def _command_argv(self, script, tty=False):
+        """Like argv, for a script with a command of the caller. Everything else runs as root, that as the user the image asks for."""
+        return self.argv(script, tty)
+
+    def _as_user(self):
+        """What to write before a program so that it runs as that user, where _command_argv does not see to it."""
+        return ""
+
+    def _adopt(self, info):
+        """Takes over what a saved image says about its commands. Only one made from a Dockerfile names a user and a directory."""
+        self.meta["image_env"] = info["env"]
+        if "user" in info:
+            self.meta.update(user=info["user"], workdir=info["workdir"])
+
+    def _exports(self):
+        return [f"export {k}={q(v)}" for k, _, v in (e.partition("=") for e in self.meta.get("image_env", ()))]
+
     # ---- running commands -----------------------------------------------------------------------------------
 
     def _script(self, command, cwd, env, run_id, log=None):
@@ -220,7 +277,7 @@ class Env:
             # the command that started it. It has to begin after the display, or its windows never appear there.
             lines.append(f"""{WINE_EXPORT}
 [ -e /run/wine ] || {{ {self._prologue('wine')}
-wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""")
+wineserver -p; $WINELOADER cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""")
             # A batch file, because Wine escapes quotes inside arguments in a way that cmd does not understand.
             # It also saves the full exit code: Linux keeps only the low 8 bits, which would turn a failure like 0x100 into 0.
             batch, saved = f"{self.scratch}/{run_id}.bat", f"{self.scratch}/{run_id}.rc"
@@ -234,7 +291,7 @@ wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""
             # Every x86_64 process costs 25 ms under Rosetta, hence no "wine" script, no second shell and native tools where they exist.
             command = f"""$WINELOADER cmd /c {q('Z:' + batch.replace('/', chr(92)))}; r=$?; PATH=/.ulpose/bb:$PATH rm -f {batch}
 c=0; [ ! -e {saved} ] || read -r c < {saved}; [ $r = 0 ] && [ "${{c#0}}" = "$c" ] && r=1; exit $r"""
-        run = f"({command})" if self.meta["os"] == "windows" and not log else f"$S -c {q(command)}"
+        run = f"({command})" if self.meta["os"] == "windows" and not log else f"{self._as_user()}$S -c {q(command)}"
         lines += [self._prologue(run_id), *(f"export {k}={q(v)}" for k, v in (env or {}).items()),
                   f"cd {q(cwd or self.meta['workdir'])} || exit 1",
                   "S=sh; command -v bash >/dev/null 2>&1 && S=bash",
@@ -248,12 +305,12 @@ c=0; [ ! -e {saved} ] || read -r c < {saved}; [ $r = 0 ] && [ "${{c#0}}" = "$c" 
             raise Error("invalid environment variable name")
         script = self._script(command, cwd, env, run_id, log)
         if not env and len(script) < 8000:
-            return self.argv(script, tty)
+            return self._command_argv(script, tty)
         path = f"{self.scratch}/.ulpose-{run_id}"
-        up = subprocess.run(self.argv(f"umask 077; cat > {q(path)}"), input=f'rm -f "$0"\n{script}\n'.encode(), capture_output=True)
+        up = subprocess.run(self._command_argv(f"umask 077; cat > {q(path)}"), input=f'rm -f "$0"\n{script}\n'.encode(), capture_output=True)
         if up.returncode:
             raise Error(f"cannot reach {self.name}: {up.stderr.decode(errors='replace').strip()}")
-        return self.argv(f"exec sh {q(path)}", tty)
+        return self._command_argv(f"exec sh {q(path)}", tty)
 
     def call(self, command, cwd=None, env=None, tty=False):
         """Runs a command attached to this terminal and returns its exit code."""
@@ -285,11 +342,12 @@ c=0; [ ! -e {saved} ] || read -r c < {saved}; [ $r = 0 ] && [ "${{c#0}}" = "$c" 
                 p.wait()
         seconds = time.monotonic() - began
         code = p.returncode
-        if code == 255 and not timed_out and self.meta["backend"] == "microvm":
+        if code and not timed_out and (self.meta["backend"] == "container" or code == 255 and self.meta["backend"] == "microvm"):
             if self.state() != "running":
                 raise Error(f"{self.name} stopped while the command was running\n{self.logs()[-2000:]}")
-            # ssh also answers 255 when the shell around the command was killed, and then its children are still running.
-            self._kill(run_id)
+            if self.meta["backend"] == "microvm":
+                # ssh also answers 255 when the shell around the command was killed, and then its children are still running.
+                self._kill(run_id)
         if code < 0:
             code = 128 - code  # killed locally (native backend): report it the way a shell would
         try:
@@ -313,14 +371,18 @@ c=0; [ ! -e {saved} ] || read -r c < {saved}; [ $r = 0 ] && [ "${{c#0}}" = "$c" 
 
     # ---- files ----------------------------------------------------------------------------------------------
 
-    def push(self, src, dst=None, include_secrets=False):
-        """Copies a file or project in, replacing what an earlier push of the same project left behind."""
+    def push(self, src, dst=None, include_secrets=False, keep=False):
+        """Copies a file or project in, replacing what an earlier push of the same project left behind. With `keep`, existing files stay as they are."""
         src = Path(src).resolve()
         if not src.exists():
             raise Error(f"{src} does not exist")
         self.start()
         dst = dst or self.meta["workdir"]
         files, skipped = (project_files(src, include_secrets) if src.is_dir() else ([src.name], []))
+        if keep:  # asks which files exist, because not every tar can skip them
+            ask = f'cd {q(dst)} && while IFS= read -r f; do [ ! -e "$f" ] && [ ! -L "$f" ] || printf "%s\\n" "$f"; done'
+            there = subprocess.run(self.argv(ask), input="".join(f"{f}\n" for f in files).encode(), capture_output=True).stdout
+            files = sorted(set(files) - set(there.decode(errors="replace").split("\n")))
         base = src if src.is_dir() else src.parent
         # The manifest lets the next push delete files that have since been removed from the project.
         manifest = "".join(f"{f}\n" for f in files).encode()
@@ -458,9 +520,12 @@ i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp
     # ---- the end --------------------------------------------------------------------------------------------
 
     def destroy(self):
-        self._destroy()
-        if self.dir.exists():
-            shutil.rmtree(self.dir)
+        try:
+            self._destroy()
+            if self.dir.exists():
+                shutil.rmtree(self.dir)
+        finally:
+            self._release()
         audit("destroy", self.name)
 
 
@@ -509,10 +574,16 @@ def _secret(name):
 
 
 def collect_garbage():
-    """Removes temporary environments whose owner died before destroying them."""
+    """Removes temporary environments whose owner died before destroying them. Those on a real machine stay: it may be out of reach,
+    and the process numbers kept there may belong to other programs since it was restarted."""
     for env in Env.list():
-        if env.meta["temp"] and time.time() - env.meta["created"] > 300 and env.state() in ("stopped", "missing"):
-            env.destroy()
+        if env.meta["temp"] and not getattr(env, "target", None):
+            with suppress(Error, OSError, ImportError):  # its owner lives, someone else is removing it, or that is not possible right now
+                if env.meta.get("claimed"):
+                    env._claim(alone=True)
+                elif time.time() - env.meta["created"] < 300 or env.state() not in ("stopped", "missing"):
+                    continue  # an older version made it, or a system without such locks: its owner may live as long as it runs
+                env.destroy()
 
 
 def strict(command, target):
@@ -535,11 +606,80 @@ def prepared(label, base, arch, setup, project=None, profile="full"):
         with Env.create(os="linux", arch=arch, image=base, profile=profile, temp=True) as env:
             if project:
                 env.push(project)
-            r = env.run(strict(setup, "linux"), timeout=1800)
-            if r["exit_code"] != 0:
-                raise Error(f"setup failed ({'timed out' if r['timed_out'] else 'exit ' + str(r['exit_code'])}):\n{r['output'][-4000:]}")
+            _checked(env.run(strict(setup, "linux"), timeout=1800), "setup")
             env.snapshot(label, setup=setup.strip())
     return label
+
+
+def _checked(r, what):
+    """The output of a setup command, or an error that shows the end of it."""
+    if r["exit_code"] != 0:
+        raise Error(f"{what} failed ({'timed out' if r['timed_out'] else 'exit ' + str(r['exit_code'])}):\n{r['output'][-4000:]}")
+    return r["output"]
+
+
+def built(root, dockerfile, arch):
+    """Name of the image that a project's Dockerfile describes. Buildah makes it inside an environment, from the same files that a test gets.
+    The newest image is kept, and the layers it consists of, so nothing runs again until a file changes, and then only the steps it affects."""
+    files, held = project_files(root)
+    name = str(PurePosixPath(dockerfile))
+    if name not in files:
+        raise Error(f"{dockerfile} is not one of the project's files: it is missing, ignored by Git, a likely secret or outside the project")
+    # HOME is part of the name because a container engine keeps the images of all its users together.
+    label = "cache-" + hashlib.sha256(json.dumps([str(HOME), str(root), name, arch, TEMPLATES["buildah"]]).encode()).hexdigest()[:16]
+    key = _fingerprint(root, files)
+
+    def ready():
+        return images.saved(label) and images.info(label)["key"] == key
+
+    if ready():
+        return label
+    with lock(f"image-{label}"):
+        if ready():
+            return label
+        layers = f"{label}-layers"
+        with Env.create(arch=arch, image=layers if images.saved(layers) else "buildah", profile="full", temp=True, build=label) as env:
+            env.push(root, "/ctx")
+            build = f"buildah build --format docker --network host --layers {env.buildah_options}"
+            # An unchanged Dockerfile needs only images that are there already. If it has several stages, Buildah would still ask
+            # the registry for newer ones each time, and Docker Hub limits how often an address may do that in an hour.
+            r = env.run(strict(f"""rm .ulpose-files
+f={q('./' + name)}; last=/var/lib/containers/Dockerfile
+cmp -s "$f" $last && ! grep -q -- --platform "$f" && pull=--pull=never
+{build} $pull -t r -f "$f" . 2>&1 | tee /log
+cp "$f" $last""", "linux"), "/ctx", timeout=1800)
+            if r["exit_code"] == 0:
+                about = env.run("buildah inspect --type image --format '{{.FromImageID}} {{json .Docker.Config}}' r", limit=1 << 20)
+                image_id, config = _checked(about, "inspecting the image").split(maxsplit=1)
+                config = json.loads(config)
+                workdir = config.get("WorkingDir")
+                meta = {"ref": dockerfile, "arch": arch, "id": image_id, "key": key, "parent": None, "user": config.get("User") or "",
+                        "workdir": "/work" if workdir in (None, "", "/", "/go") else workdir,  # Go refuses projects in /go, where its image starts
+                        "env": [e for e in config.get("Env") or [] if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", e)]}
+                if images.saved(label) and images.info(label)["id"] == image_id:
+                    images.describe(label, {**images.info(label), "key": key})  # what changed is not in the image
+                    return label
+                env._publish(build, label, meta)
+                env._posix("""for i in $(buildah images -aq --no-trunc --filter dangling=true); do i=${i#*:}
+grep -q "^--> $(echo $i | cut -c1-12)" /log || echo $i; done | xargs -r buildah rmi -f""")  # layers that this build no longer uses
+            env._keep_layers(layers)  # after a failed step too, so that the next attempt starts from there
+        if held and r["exit_code"]:
+            r["output"] += f"\nnot copied, may contain secrets: {', '.join(held)}"
+        _checked(r, f"building {dockerfile}")
+    return label
+
+
+def _fingerprint(root, files):
+    """Checksum of these files and their names and permissions. Links count as such, because they may lead outside the project."""
+    h = hashlib.sha256()
+    for f in files:
+        mode = (root / f).lstat().st_mode
+        content = os.readlink(root / f) if stat.S_ISLNK(mode) else ""
+        if stat.S_ISREG(mode):
+            with open(root / f, "rb") as fh:
+                content = hashlib.file_digest(fh, "sha256").hexdigest()
+        h.update(json.dumps([f, mode, content]).encode())
+    return h.hexdigest()
 
 
 def resolve_image(ref, arch):
@@ -563,11 +703,18 @@ class MicroVM(Env):
     def _create(self, h, mount, disk_gb, nested):
         m = self.meta
         boot = images.boot_assets()
-        image = images.ensure(resolve_image(m["image"], m["arch"]), m["arch"])
+        arch = h["arch"] if "build" in m else m["arch"]  # what a build runs may need Rosetta, but not Buildah
+        image = images.ensure(resolve_image(m["image"], arch), arch)
         info = images.info(image)
-        m.update(image=image, ref=info.get("ref"), digest=info.get("digest"), image_env=info["env"])
+        m.update(image=image, ref=info.get("ref"), digest=info.get("digest"))
+        self._adopt(info)
         disk = self.dir / "disk.img"
         images.clone(images.path(image), disk)
+        disks = [(disk, False), (boot / "tools.img", True)]
+        if "build" in m:
+            disks.append((self.dir / "new.img", False))
+            with open(self.dir / "new.img", "wb") as f:
+                f.truncate(images.DISK_GB << 30)
         if disk_gb and disk_gb << 30 != disk.stat().st_size:
             if disk_gb << 30 < disk.stat().st_size:
                 raise Error(f"the disk limit cannot be below {disk.stat().st_size >> 30} GB for image {image}")
@@ -586,7 +733,7 @@ class MicroVM(Env):
             if mode not in ("", "ro", "rw") or not Path(path).is_dir():
                 raise Error("mount must be an existing directory, optionally followed by :rw")
             shares, guest["U_MOUNT"] = [("share", Path(path).resolve(), mode != "rw")], m["workdir"]
-        vm.configure(self.dir, kernel=boot / "Image", initrd=boot / "initrd", disks=[(disk, False), (boot / "tools.img", True)],
+        vm.configure(self.dir, kernel=boot / "Image", initrd=boot / "initrd", disks=disks,
                      cpus=min(cpus, h["cpus"]), memory_mb=cap, guest_env=guest, shares=shares, net=m["net"],
                      rosetta=m["arch"] == "x86_64", nested=nested, idle=m["idle"] and max(1, m["idle"] - self._linger()), discard_on_idle=m["temp"])
 
@@ -605,8 +752,10 @@ class MicroVM(Env):
                 while chunk := s.recv(4096):
                     reply += chunk
             return json.loads(reply) if reply else {}
-        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
-            return None
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN):  # it can exit at any moment
+                return None
+            raise
 
     def state(self):
         if self._control("status") is not None:
@@ -626,11 +775,14 @@ class MicroVM(Env):
         with lock(f"env-{self.name}"):
             if self.state() == "running":
                 return
-            resuming = (self.dir / "state.vzsave").exists()
+            resuming = self.state() == "suspended"
             if not self._boot():
-                # A saved state can become unusable, for example after a macOS update. The disk is still good.
-                if not (resuming and self._boot()):
-                    raise Error(f"{self.name} did not start:\n{self.logs()[-3000:]}")
+                if self.state() == "suspended":  # never start afresh unasked: that would lose the programs
+                    raise Error(f"""{self.name} cannot be resumed now, but its programs are still saved.
+This can happen while the Mac's screen is locked: unlock it and try again.
+If it keeps failing, for example after a macOS update, `ulpose stop {self.name}` gives up the programs and keeps the files.
+{self.logs()[-1000:]}""")
+                raise Error(f"{self.name} did not {'resume' if resuming else 'start'}:\n{self.logs()[-3000:]}")
             if self.meta.pop("grow", None):
                 self._posix("/.ulpose/bin/resize2fs /dev/vda")
                 self._save()
@@ -671,6 +823,8 @@ class MicroVM(Env):
 
     def suspend(self):
         """Saves memory and processes to disk. Resuming needs the full memory cap, unlike a fresh start."""
+        if self.state() == "running":
+            self._posix("/.ulpose/bb/sync")  # so that `stop` can give up the saved memory without losing files
         r = self._control("suspend")
         if r is None:
             raise Error(f"{self.name} is not running")
@@ -692,6 +846,26 @@ class MicroVM(Env):
         images.save(image, self.dir / "disk.img", {"ref": self.meta.get("ref"), "digest": self.meta.get("digest"), "arch": self.meta["arch"],
                                                    "env": self.meta["image_env"], "parent": self.meta["image"], "setup": setup})
         audit("snapshot", self.name, image=image)
+
+    @property
+    def buildah_options(self):
+        # Only where it has to be, because naming a platform makes Buildah ask the registry for a newer base image each time.
+        return "--isolation oci" + (" --platform linux/amd64" if self.meta["arch"] == "x86_64" else "")
+
+    def _publish(self, build, name, meta):
+        """Saves the image that Buildah made as a root disk, like guest/mkimage does for one from a registry."""
+        _checked(self.run(strict(f"""/.ulpose/bin/mke2fs -q -t ext4 -m 0 -J size=16 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard /dev/vdc
+mkdir -p /new && mount -o noatime,noinit_itable /dev/vdc /new
+{EXPORT % (build, "type=local,dest=/new")}
+mkdir -p /new/.ulpose /new/proc /new/sys /new/dev /new/run /new/tmp && chmod 1777 /new/tmp
+umount /new""", "linux"), "/", timeout=1800), f"saving the image of {meta['ref']}")
+        images.save(name, self.dir / "new.img", meta)
+
+    def _keep_layers(self, name):
+        self._posix("rm -rf /ctx /log; sync; /.ulpose/bb/fstrim /; sync")
+        images.save(name, self.dir / "disk.img", images.info(self.meta["image"]))
+        if images.path(name).stat().st_blocks * 512 > images.DISK_GB << 29:  # they would leave the next build less than half of the disk
+            images.remove(name)
 
     def forward(self, port, local=None):
         self.start()
@@ -723,8 +897,19 @@ class MicroVM(Env):
         lines = [f"C=/sys/fs/cgroup/u/{run_id}; /.ulpose/bb/mkdir -p $C && echo $$ > $C/cgroup.procs"]
         if self.meta["net"]:
             lines.append("while [ -e /run/net-pending ]; do /.ulpose/bb/sleep 0.02; done")
-        lines += ["[ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0", *(f"export {k}={q(v)}" for k, _, v in (e.partition("=") for e in self.meta["image_env"]))]
-        return "\n".join(lines)
+        lines.append("[ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0")
+        if self._as_user():  # like Docker: its home folder, no variables about the login, and an output that it may open again
+            user = q(self.meta["user"].split(":")[0])
+            lines.append(f"""set -- $(/.ulpose/bb/awk -F: -v u={user} '$1 == u || $3 == u {{print $3, $4, $6; exit}}' /etc/passwd)
+unset USER LOGNAME SHELL MAIL; export HOME=${{3:-/}}; /.ulpose/bb/chown ${{1:-{user}}} /proc/$$/fd/1 /proc/$$/fd/2""")
+        return "\n".join(lines + self._exports())
+
+    def _as_user(self):
+        user, _, group = self.meta.get("user", "").partition(":")
+        if user in ("", "root", "0"):
+            return ""
+        groups = f"--regid {q(group)} --clear-groups" if group else "--regid ${2:-0} $([ $1 ] && echo --init-groups || echo --clear-groups)"
+        return f"/.ulpose/bin/setpriv --reuid ${{1:-{q(user)}}} {groups} "
 
     def _kill(self, run_id):
         try:
@@ -792,28 +977,69 @@ def _private_bytes(path):
 
 # ---- containers, for Linux hosts ----------------------------------------------------------------------------
 
+# What Docker's default filter refuses, except for the calls that create namespaces and mount file systems, which Podman allows anyway.
+FORBIDDEN_CALLS = """acct add_key bpf clock_settime clock_settime64 create_module delete_module fanotify_init finit_module get_kernel_syms
+get_mempolicy init_module io_uring_enter io_uring_register io_uring_setup ioperm iopl kcmp kexec_file_load kexec_load keyctl lookup_dcookie mbind
+migrate_pages move_pages nfsservctl open_by_handle_at perf_event_open personality pidfd_getfd process_madvise query_module quotactl quotactl_fd
+reboot request_key set_mempolicy set_mempolicy_home_node settimeofday stime swapoff swapon _sysctl sysfs syslog uselib userfaultfd ustat vhangup
+vm86 vm86old""".split()
+FORBIDDEN_SOCKETS = (3, 4, 5, 6, 11, 12, 19, 20, 23, 25, 34, 37, 38, 40)  # families, such as 40, which leads to the hypervisor
+# The mask is there because the kernel ignores the upper half of the family: without it, 40 + 2**32 would get through.
+# shortcut: with Docker on x86_64 hosts, a build step cannot start 32-bit programs, add "archMap" when a project needs them
+SECCOMP = {"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": FORBIDDEN_CALLS, "action": "SCMP_ACT_ERRNO"}, *(
+    {"names": ["socket"], "action": "SCMP_ACT_ERRNO", "args": [{"index": 0, "value": 0xffffffff, "valueTwo": n, "op": "SCMP_CMP_MASKED_EQ"}]}
+    for n in FORBIDDEN_SOCKETS)]}
+
 
 class Container(Env):
+    buildah_options = "--isolation chroot"  # the only one that works without further rights
+
     def _create(self, h, mount, disk_gb, nested):
+        if disk_gb or nested:
+            raise Error("container environments have no disk limit and no nested virtualization")
         m = self.meta
         m["cli"] = h["container_cli"]
-        ref = resolve_image(m["image"], m["arch"])
+        ref = resolve_image("buildah" if "build" in m else m["image"], m["arch"])
         if images.saved(ref):
+            self._adopt(images.info(ref))
             ref = images.info(ref)["container"]
         else:
             reg = images.Registry(ref)  # Podman wants fully qualified names
             ref = f"{'docker.io' if reg.host == 'registry-1.docker.io' else reg.host}/{reg.repo}" + ("@" if reg.want.startswith("sha256:") else ":") + reg.want
         m["container"] = f"ulpose-{self.name}"
         cap, cpus = PROFILES[m["profile"]]
-        args = ["--name", m["container"], "--hostname", self.name, "--init", "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
+        # As root and without the image's own start command, like in a microVM: both can keep every command from running.
+        args = ["--name", m["container"], "--hostname", self.name, "--init", "--user", "0", "--entrypoint", "sh",
+                "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
                 "--pids-limit", "4096", "--security-opt", "no-new-privileges",
                 "--platform", "linux/" + {"arm64": "arm64", "x86_64": "amd64"}[m["arch"]]]
         if not m["net"]:
             args += ["--network", "none"]
+        if "build" in m:
+            volume = f"ulpose-{m['build']}"
+            images.describe(f"{m['build']}-layers", {"container": ref, "volume": volume, "cli": m["cli"], "arch": m["arch"], "env": []})
+            # Buildah mounts file systems, in a user namespace. AppArmor and SELinux forbid that in containers, and so does Docker's filter.
+            args += ["--volume", f"{volume}:/var/lib/containers", "--security-opt", "apparmor=unconfined", "--security-opt", "label=disable"]
+            if m["cli"] == "docker":
+                (self.dir / "seccomp.json").write_text(json.dumps(SECCOMP))
+                args += ["--security-opt", f"seccomp={self.dir / 'seccomp.json'}"]
         if mount:
             path, _, mode = mount.partition(":")
             args += ["--volume", f"{Path(path).resolve()}:{m['workdir']}:{'rw' if mode == 'rw' else 'ro'}"]
-        self._cli("run", "--detach", *args, ref, "sleep", "infinity")
+        self._save()  # if this process is killed now, others can still find the container
+        self._cli("run", "--detach", *args, ref, "-c", self._first_process())
+
+    def _first_process(self):
+        """Script that ends once no command has used the container for a while, which stops the container. Every command leaves an empty
+        file named after its process (see argv), and the file is removed when that process has ended. The container waits for `sleep`
+        and not for the loop, because a shell gives up when it cannot start another process, and a program inside can cause that."""
+        idle = self.meta["idle"]
+        step = max(1, idle // 60)
+        watch = f"""(n=0; while sleep {step}; do n=$((n + {step})); for f in /dev/shm/ulpose-*; do
+[ -e "$f" ] || continue; n=0; [ -d "/proc/${{f##*-}}" ] || rm -f "$f"; done; [ $n -ge {idle} ] && kill $$; done) &
+""" if idle > 0 else ""
+        # These would claim that a display and Wine still run, although they ended with the container.
+        return "rm -rf /tmp/.X11-unix /tmp/.X0-lock /run/wine\n" + watch + "exec sleep infinity"
 
     def _cli(self, *args):
         r = subprocess.run([self.meta["cli"], *args], capture_output=True, text=True)
@@ -822,7 +1048,12 @@ class Container(Env):
         return r.stdout.strip()
 
     def argv(self, script, tty=False):
-        return [self.meta["cli"], "exec", "-i", *(["-t"] if tty else []), self.meta["container"], "sh", "-c", script]
+        used = "{ true > /dev/shm/ulpose-$$; } 2>/dev/null\n" if self.meta["idle"] > 0 else ""
+        return [self.meta["cli"], "exec", "-i", *(["-t"] if tty else []), self.meta["container"], "sh", "-c", used + script]
+
+    def _command_argv(self, script, tty=False):
+        argv = self.argv(script, tty)
+        return [*argv[:2], *(["--user", self.meta["user"]] if self.meta.get("user") else []), *argv[2:]]
 
     def state(self):
         r = subprocess.run([self.meta["cli"], "inspect", "--format", "{{.State.Running}}", self.meta["container"]], capture_output=True, text=True)
@@ -840,7 +1071,7 @@ class Container(Env):
         subprocess.run([self.meta["cli"], "rm", "--force", "--volumes", self.meta["container"]], capture_output=True)
 
     def _prologue(self, run_id):
-        return f"mkdir -p {q(self.meta['workdir'])}; [ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0"
+        return "\n".join([f"mkdir -p {q(self.meta['workdir'])}; export HOME=${{HOME:-/}}; [ -S /tmp/.X11-unix/X0 ] && export DISPLAY=:0", *self._exports()])
 
     def _kill(self, run_id):
         # A container's cgroup is read-only from inside, so the only complete kill is stopping it; files survive.
@@ -851,29 +1082,42 @@ class Container(Env):
             raise Error(f"image {image} already exists")
         ref = f"localhost/ulpose/{image}"
         self._cli("commit", self.meta["container"], ref)
-        path = images.path(image).with_suffix(".json")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"name": image, "container": ref, "arch": self.meta["arch"], "env": [], "parent": self.meta["image"], "setup": setup}))
+        images.describe(image, {"container": ref, "cli": self.meta["cli"], "arch": self.meta["arch"], "env": [], "parent": self.meta["image"], "setup": setup})
         audit("snapshot", self.name, image=image)
 
+    def _publish(self, build, name, meta):
+        """Hands Podman or Docker the image that Buildah made. Only its files, because an archive of an image could replace others of the user."""
+        ref = f"localhost/ulpose/{name}"
+        _checked(self.run(strict(EXPORT % (build, "type=tar,dest=/new.tar"), "linux"), "/", timeout=1800), f"saving the image of {meta['ref']}")
+        with subprocess.Popen(self.argv("cat /new.tar"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as tar:
+            r = subprocess.run([self.meta["cli"], "import", "--change", f"LABEL ulpose={name}", "-", ref], stdin=tar.stdout, capture_output=True, text=True)
+        if r.returncode or tar.returncode:
+            raise Error(f"{self.meta['cli']} import failed: {r.stderr.strip()[-2000:]}")
+        images.describe(name, {**meta, "container": ref, "cli": self.meta["cli"]})
+        # The image before this one has lost its name and goes, now or after a later build if an environment still uses it.
+        subprocess.run([self.meta["cli"], "image", "prune", "--force", "--filter", f"label=ulpose={name}"], capture_output=True)
+
+    def _keep_layers(self, name):
+        self._posix(f"[ $(du -sm /var/lib/containers | cut -f1) -lt {images.DISK_GB << 9} ] || rm -rf /var/lib/containers/*")  # they are in a volume
+
     def forward(self, port, local=None):
+        self._posix("true > /dev/shm/ulpose-1")  # process 1 never ends, so the container stays, as a microVM does while its tunnel is open
         ip = self._cli("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", self.meta["container"])
         if not ip:
             raise Error("this container has no reachable address; rootless Podman and --net none do not provide one")
         return f"{ip}:{port}"
 
     def logs(self):
-        return self._cli("logs", self.meta["container"])
+        return subprocess.run([self.meta["cli"], "logs", self.meta["container"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
 
     def stats(self):
-        if self.state() != "running":
+        try:  # it can stop or be removed at any time
+            pid = self._cli("inspect", "--format", "{{.State.Pid}}", self.meta["container"])
+            group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[-1]
+            base = next(d for d in (Path("/sys/fs/cgroup" + group), Path("/sys/fs/cgroup" + group).parent) if (d / "memory.current").exists())
+            return {"memory_mb": round(int((base / "memory.current").read_text()) / 2**20, 1), "peak_memory_mb": round(int((base / "memory.peak").read_text()) / 2**20, 1)}
+        except (Error, OSError, StopIteration):
             return {}
-        pid = self._cli("inspect", "--format", "{{.State.Pid}}", self.meta["container"])
-        group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[-1]
-        base = next((d for d in (Path("/sys/fs/cgroup" + group), Path("/sys/fs/cgroup" + group).parent) if (d / "memory.current").exists()), None)
-        if not base:
-            return {}
-        return {"memory_mb": round(int((base / "memory.current").read_text()) / 2**20, 1), "peak_memory_mb": round(int((base / "memory.peak").read_text()) / 2**20, 1)}
 
 
 # ---- macOS on macOS, confined by the system sandbox ---------------------------------------------------------
@@ -884,8 +1128,8 @@ class Native(Env):
     files are unreadable. Command line tools in the user's PATH stay readable, even those in the home folder."""
 
     def _create(self, h, mount, disk_gb, nested):
-        if mount or nested:
-            raise Error("native macOS environments copy files in; they have no mounts and no nested virtualization")
+        if mount or nested or disk_gb:
+            raise Error("native macOS environments copy files in; they have no mounts, no disk limit and no nested virtualization")
         real = self.dir.resolve()
         self.meta["workdir"] = str(real / "work")
         for d in ("work", "home", "tmp"):
@@ -894,12 +1138,15 @@ class Native(Env):
         private = [Path.home().resolve(), HOME.resolve(), *map(Path, ("/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders"))]
         tools = [p for p in (Path(x).resolve() for x in self.meta["path"].split(":") if x) if p not in private and any(p.is_relative_to(x) for x in private)]
         tools += [p.parent / "lib" for p in tools if p.name == "bin" and (p.parent / "lib").is_dir()]
+        user_dir = Path(os.confstr(65537)).resolve().parent  # _CS_DARWIN_USER_TEMP_DIR, which Python does not name
         quote = json.dumps  # sandbox profiles use the same string escapes
         (self.dir / "profile.sb").write_text("\n".join([
             "(version 1)", "(deny default)", '(import "system.sb")',
             "(allow process-fork)", "(allow process-exec*)", "(allow signal (target same-sandbox))", "(allow process-info* (target same-sandbox))",
             "(allow sysctl-read)", "(allow file-ioctl)", "(allow pseudo-tty)", "(allow ipc-posix-sem ipc-posix-shm)",
             "(allow file-read*)", *(f"(deny file-read* (subpath {quote(str(p))}))" for p in private), "(allow file-read-metadata)",
+            # Programs that ask macOS for the user's temporary folder get TMPDIR if they cannot see its parent. An environment inside it has to see it.
+            *([] if real.is_relative_to(user_dir) else [f"(if (defined? 'file-test-existence) (deny file-test-existence (literal {quote(str(user_dir))})))"]),
             *(f"(allow file-read* (subpath {quote(str(p))}))" for p in tools),
             f'(allow file-read* file-write* (subpath {quote(str(real))}))', f'(deny file-write* (literal {quote(str(real / "profile.sb"))}) (literal {quote(str(real / "env.json"))}))',
             '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))',
@@ -941,8 +1188,8 @@ class Remote(Env):
             raise Error(f"the remote of {self.name} is no longer configured")
 
     def _create(self, h, mount, disk_gb, nested):
-        if mount or nested:
-            raise Error("remote environments copy files in; they have no mounts and no nested virtualization")
+        if mount or nested or disk_gb:
+            raise Error("remote environments copy files in; they have no mounts, no disk limit and no nested virtualization")
         base = f"ulpose-envs/{self.name}"
         r = self._posix(f"mkdir {base.replace('/', chr(92))}" if self.meta["os"] == "windows" else f"umask 077; mkdir -p {base}/work {base}/tmp && cd {base} && pwd", 30)
         if r.returncode:

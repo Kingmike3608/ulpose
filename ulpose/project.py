@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import Error, host
-from .envs import Env, prepared, remotes, resolve_image, strict
+from .envs import Env, built, prepared, remotes, resolve_image, strict
 
 _VENV = ".ulpose-venv/bin/python -m"
 RECIPES = (  # language, files that identify it, files that decide its dependencies, image, setup, test
@@ -23,8 +23,8 @@ CONFIG = "ulpose.json"
 SETTINGS = {"test", "setup", "image", "arch", "profile", "net", "disk_gb", "real"}
 
 
-def inspect(project):
-    """What the project is, and what ulpose would run for each OS. Settings in ulpose.json win over detection."""
+def inspect(project, image=None):
+    """What the project is, and what ulpose would run for each OS. Settings in ulpose.json win over detection, and `image` over both."""
     root = Path(project).resolve()
     if not root.is_dir():
         raise Error(f"{root} is not a directory")
@@ -41,9 +41,16 @@ def inspect(project):
         base = dict(found) if target != "windows" else {}  # a Linux image and its tools say nothing about Windows
         if target == "macos":
             base.pop("image", None)
+        if target == "linux" and base and _is_path(image or saved.get(target, {}).get("image")):
+            base = {"test": base["test"].replace(_VENV, "python3 -m")}  # a Dockerfile installs what the project needs
         targets[target] = {**base, **saved.get(target, {})}
     return {"project": str(root), "language": recipe[0] if recipe else None, "dependency_files": [f for f in recipe[2] if (root / f).exists()] if recipe else [],
             "config": CONFIG if saved else None, "targets": targets}
+
+
+def _is_path(image):
+    """Whether this names a Dockerfile in the project, such as ./Dockerfile, and not an image."""
+    return isinstance(image, str) and image.startswith("./")
 
 
 def test(project, target="linux", timeout=1800, **options):
@@ -51,7 +58,7 @@ def test(project, target="linux", timeout=1800, **options):
     began = time.time()
     entry = {"os": target, "arch": options.get("arch"), "status": "error"}
     try:
-        info = inspect(project)
+        info = inspect(project, options.get("image"))
         plan = {**info["targets"].get(target, {}), **{k: v for k, v in options.items() if v is not None}}
         command, setup = plan.pop("test", None), plan.pop("setup", None)
         h = host.detect()
@@ -66,7 +73,13 @@ def test(project, target="linux", timeout=1800, **options):
         run_test, run_setup = strict(command, target), strict(setup or "", target)
         root = Path(info["project"])
         image = plan.pop("image", None)
-        if setup and target == "linux" and route["backend"] in ("microvm", "container"):
+        local = target == "linux" and route["backend"] in ("microvm", "container")
+        dockerfile = image if _is_path(image) else None
+        if dockerfile:
+            if not local:
+                raise Error(f"{dockerfile} can only be used for Linux on this machine, not for {target} with {route['backend']}")
+            image = built(root, dockerfile, arch)
+        elif setup and local:
             image = image or "debian:trixie-slim"
             key = hashlib.sha256(json.dumps([image, arch, setup]).encode())
             for f in info["dependency_files"]:
@@ -75,8 +88,8 @@ def test(project, target="linux", timeout=1800, **options):
             setup = None
         entry["prepare_seconds"] = round(time.time() - began, 2)
         with Env.create(os=target, arch=arch, image=image, temp=True, **plan) as env:
-            pushed = env.push(root)
-            entry["image"], entry["digest"] = env.meta.get("ref") or env.meta["image"], env.meta.get("digest")
+            pushed = env.push(root, keep=bool(dockerfile))
+            entry["image"], entry["digest"] = dockerfile or env.meta.get("ref") or env.meta["image"], env.meta.get("digest")
             if pushed["skipped_as_secrets"]:
                 entry["skipped_as_secrets"] = pushed["skipped_as_secrets"]
             if setup:

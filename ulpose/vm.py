@@ -87,12 +87,12 @@ def spawn(d):
 
 def run_to_completion(d, timeout):
     """Boots a throwaway builder VM and checks that its script reported success."""
-    p = spawn(d)
+    p, problem = spawn(d), None
     try:
         p.wait(timeout)
     except subprocess.TimeoutExpired:
         p.kill()
-        raise Error(f"builder VM timed out after {timeout}s; see {d}/console.log") from None
+        problem = f"timed out after {timeout}s"
     console = (d / "console.log").read_text(errors="replace") if (d / "console.log").exists() else ""
-    if "ULPOSE-OK" not in console:
-        raise Error(f"builder VM failed:\n{console[-2000:]}{(d / 'vmm.log').read_text()[-500:]}")
+    if problem or "ULPOSE-OK" not in console:
+        raise Error(f"builder VM {problem or 'failed'}:\n{console[-2000:]}{(d / 'vmm.log').read_text()[-500:]}")

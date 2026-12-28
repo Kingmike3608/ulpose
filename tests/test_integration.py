@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ulpose import Error, host, images, project
-from ulpose.envs import HOME, Env, collect_garbage, prepared, set_remote
+from ulpose.envs import HOME, Env, built, collect_garbage, prepared, set_remote
 
 ALPINE = {"image": "alpine:3.22", "profile": "minimal"}
 MAC = sys.platform == "darwin"
@@ -49,6 +49,13 @@ class Case(unittest.TestCase):
         r = (env or self.env).run(command, **options)
         self.assertEqual(r["exit_code"], 0, r["output"])
         return r["output"].strip()
+
+    def forward(self, env):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        address, port = env.forward(8000, port).split(":")
+        return address, int(port)
 
 
 class Linux(Case):
@@ -123,11 +130,7 @@ class Linux(Case):
 
     def test_port_forwarding(self):
         self.env.spawn("nc -lk -p 8000 -e echo hello")
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        address, port = self.env.forward(8000, port).split(":")
-        with socket.create_connection((address, int(port)), 5) as s:
+        with socket.create_connection(self.forward(self.env), 5) as s:
             self.assertEqual(s.recv(100), b"hello\n")
 
     def test_memory_limit(self):
@@ -145,11 +148,16 @@ class Linux(Case):
         env.input("mousemove", "50", "50", "type", "--delay", "20", "echo typed > /tmp/f\n")
         self.assertEqual(self.out("sleep 0.5; cat /tmp/f", env), "typed")
         self.assertNotEqual(env.screenshot(), blank)
+        env.stop()
+        self.assertEqual(env.screenshot(), blank)  # a new display, because the old one ended with the environment
 
     def test_fork_bomb(self):
-        r = self.env.run("f() { f | f & }; f; while :; do :; done", timeout=2)  # the loop itself needs no new process
-        self.assertTrue(r["timed_out"] or r["exit_code"], r)
-        if not MAC and not r["timed_out"]:
+        try:
+            r = self.env.run("f() { f | f & }; f; while :; do :; done", timeout=2)  # the loop itself needs no new process
+            self.assertTrue(r["timed_out"] or r["exit_code"], r)
+        except Error:
+            self.assertFalse(MAC)  # short of memory, the kernel may also kill a container's first process, which stops the container
+        if not MAC:
             self.env.stop()  # containers do not track which processes a command left behind, so only a restart ends them
         self.assertLess(int(self.out("ls /proc | grep -c '^[0-9]'")), 100)
 
@@ -167,6 +175,20 @@ class Lifecycle(Case):
         self.out(f"kill -0 {pid}", env)
         self.assertLess(abs(int(self.out("date +%s", env)) - time.time()), 3)
 
+    def test_a_failed_resume_loses_nothing(self):
+        env = self.new(**ALPINE)
+        pid = env.spawn("sleep 1000")["pid"]
+        env.suspend()
+        saved = env.dir / "state.vzsave"
+        saved.chmod(0)  # macOS refuses to open it with the same error while the screen is locked
+        with self.assertRaisesRegex(Error, "still saved"):
+            env.run("true")
+        saved.chmod(0o600)
+        self.out(f"kill -0 {pid} && echo kept > /root/f", env)
+        env.suspend()
+        env.stop()  # gives up the program
+        self.assertEqual(self.out("cat /root/f", env), "kept")
+
     def test_snapshots_are_independent(self):
         env, image = self.new(**ALPINE), f"t-{secrets.token_hex(3)}"
         self.out("echo one > /root/f", env)
@@ -178,20 +200,73 @@ class Lifecycle(Case):
         with self.assertRaisesRegex(Error, "already"):
             env.snapshot(image)
 
+    def test_an_image_builder_that_crashes_starts_over(self):
+        name, run = f"t-{secrets.token_hex(3)}", images.vm.run_to_completion
+        images.boot_assets()  # these come from a builder too, but not from the one tested here
+        self.addCleanup(lambda: [images.path(name).with_suffix(s).unlink(missing_ok=True) for s in (".img", ".json")])
+        with unittest.mock.patch.object(images, "slug", return_value=name), \
+             unittest.mock.patch.object(images.vm, "run_to_completion", lambda d, _: (run(d, 60), run(d, 20))):  # the second start finds a used disk
+            images.ensure("busybox:1.37-musl", "arm64")
+        self.assertEqual(self.out("echo works", self.new(image=name, profile="minimal")), "works")
+
     def test_idle_environments_shut_down(self):
-        env, temporary = self.new(**ALPINE, idle=2), self.new(**ALPINE, idle=2, temp=True)
+        env, temporary, forwarded = [self.new(**ALPINE, idle=2, temp=temp) for temp in (False, True, False)]
         self.out("echo kept > /root/f", env)
         self.out("true", temporary)
+        self.forward(forwarded)
         self.assertEqual(self.out("sleep 4; echo busy is not idle", env), "busy is not idle")
-        time.sleep(4)
-        self.assertEqual((env.state(), temporary.state()), ("stopped", "stopped"))
+        pid = env.spawn("sleep 1000")["pid"]
+        for _ in range(8):
+            time.sleep(0.5)
+            self.out(f"kill -0 {pid}", env)  # it was not started anew: short commands are use as well
+        time.sleep(5)
+        self.assertEqual([e.state() for e in (env, temporary, forwarded)], ["stopped", "stopped", "running"])
         self.assertEqual(self.out("cat /root/f", env), "kept")
         collect_garbage()
-        self.assertTrue(temporary.dir.exists())  # its owner may still be using it
-        temporary.meta["created"] = 0
-        temporary._save()
-        collect_garbage()
-        self.assertEqual((temporary.dir.exists(), env.dir.exists()), (False, True))
+        self.assertTrue(temporary.dir.exists())  # this process may still want to use it
+
+    def test_environments_of_a_killed_program_are_removed(self):
+        for target in ("linux", "macos") if MAC else ("linux",):
+            code = f"""from ulpose.envs import Env
+env = Env.create(os={target!r}, image="alpine:3.22", profile="minimal", temp=True)
+print(env.name, flush=True)
+env.run("sleep 10")"""
+            with self.subTest(target), subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True) as p:
+                env = Env.get(p.stdout.readline().strip())
+                self.addCleanup(env.destroy)
+                collect_garbage()
+                self.assertTrue(env.dir.exists())
+                p.kill()
+                p.wait()
+                collect_garbage()
+                self.assertFalse(env.dir.exists())
+                if target == "linux":
+                    self.assertNotEqual(env.state(), "running")
+
+    def test_images_with_their_own_user_and_start_command(self):
+        env = self.new(image="quay.io/prometheus/node-exporter:v1.9.1", profile="minimal")  # as "nobody", and takes no other command
+        self.assertEqual(self.out("id -u; pwd", env), "0\n/work")
+        env.stop()
+        self.assertEqual(self.out("id -u; pwd", env), "0\n/work")
+
+    @unittest.skipIf(MAC, "a virtual machine asks its programs to end first, and they report that themselves")
+    def test_a_stopped_environment_is_not_a_failed_command(self):
+        env = self.new(**ALPINE)
+        self.out("true", env)
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(env.run, "sleep 30")
+            time.sleep(1)
+            env.stop()
+            with self.assertRaisesRegex(Error, "stopped while the command was running"):
+                job.result()
+
+    def test_a_slow_start_does_not_count_as_idle(self):
+        env = self.new(**ALPINE, idle=2)  # stops after one second without use
+        config = json.loads((env.dir / "vm.json").read_text())
+        init = (images.PKG / "guest/init").read_bytes().replace(b"\nmount", b"\nsleep 3\nmount", 1)
+        (env.dir / "initrd").write_bytes(Path(config["initrd"]).read_bytes() + images.cpio([("init", 0o100755, init)]))
+        (env.dir / "vm.json").write_text(json.dumps({**config, "initrd": str(env.dir / "initrd")}))
+        self.assertEqual(self.out("echo started", env), "started")
 
     def test_no_network(self):
         env = self.new(**ALPINE, net=False)
@@ -257,11 +332,12 @@ class Windows(Case):
     options = {"os": "windows"}
 
     @staticmethod
-    def program(code):
-        """A minimal 64-bit Windows program that consists of the given machine code."""
+    def program(code, bits=64):
+        """A minimal Windows program that consists of the given machine code."""
+        machine, header, flags, magic, base, size = {64: (0x8664, 240, 0x22, 0x20B, 0x140000000, "Q"), 32: (0x14C, 224, 0x102, 0x10B, 0x400000 << 32, "I")}[bits]
         head = b"MZ".ljust(60, b"\0") + struct.pack("<I", 64)
-        coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
-        optional = struct.pack("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", 0x20B, 14, 0, 512, 0, 0, 4096, 4096, 0x140000000, 4096, 512, 6, 0, 0, 0, 6, 0,
+        coff = b"PE\0\0" + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, header, flags)
+        optional = struct.pack(f"<HBBIIIIIQIIHHHHHHIIIIHH4{size}II", magic, 14, 0, 512, 0, 0, 4096, 4096, base, 4096, 512, 6, 0, 0, 0, 6, 0,
                                0, 8192, 512, 0, 3, 0x8100, 1 << 20, 4096, 1 << 20, 4096, 0, 16) + bytes(128)
         section = b".text\0\0\0" + struct.pack("<IIIIIIHHI", len(code), 4096, 512, 512, 0, 0, 0, 0, 0x60000020)
         return (head + coff + optional + section).ljust(512, b"\0") + code.ljust(512, b"\0")
@@ -277,20 +353,29 @@ class Windows(Case):
             self.env.run("echo 日本")
 
     def test_programs_and_crashes(self):
-        (self.dir / "ok.exe").write_bytes(self.program(b"\xb8\x2a\0\0\0\xc3"))  # mov eax, 42; ret
-        (self.dir / "crash.exe").write_bytes(self.program(b"\x31\xc0\x8b\x00\xc3"))  # reads address 0
+        programs = {
+            "ok": (b"\xb8\x2a\0\0\0\xc3", 42),  # mov eax, 42; ret
+            "crash": (b"\x31\xc0\x8b\x00\xc3", 0xC0000005),  # reads address 0: an access violation, handled by Wine
+            "divide": (b"\x31\xd2\x31\xc9\xf7\xf1\xc3", 0xC0000094),  # by zero
+        }
+        for name, (code, _) in programs.items():
+            for bits in (64, 32):
+                (self.dir / f"{name}{bits}.exe").write_bytes(self.program(code, bits))
         self.env.push(self.dir)
-        self.assertEqual(self.env.run("ok.exe")["exit_code"], 42)
-        r = self.env.run("crash.exe")
-        self.assertEqual(r["exit_code"], 0xC0000005, r["output"])  # an access violation, handled by Wine
-        self.assertIn("page fault", r["output"])
-        self.assertNotIn("rosetta error", r["output"])
+        for name, (_, expected) in programs.items():
+            for bits in (64, 32):
+                with self.subTest(name, bits=bits):
+                    r = self.env.run(f"{name}{bits}.exe")
+                    self.assertEqual(r["exit_code"], expected, r["output"])
+                    self.assertEqual("page fault" in r["output"], name == "crash", r["output"])
+                    self.assertNotIn("rosetta error", r["output"])
         (self.dir / "low-byte-zero.exe").write_bytes(self.program(b"\xb8\x00\x01\0\0\xc3"))  # exit code 256 is a failure too
         self.env.push(self.dir)
         self.assertEqual(self.env.run("low-byte-zero.exe")["exit_code"], 256)
         self.assertNotEqual(self.env.call("low-byte-zero.exe"), 0)
 
     def test_graphics(self):
+        self.assertTrue(self.env.run("notepad", timeout=3)["timed_out"])  # no display yet: windows work anyway, as silent installers need
         blank = self.env.screenshot()
         self.env.spawn("notepad")
         end = time.time() + 20
@@ -312,6 +397,28 @@ class MacOS(Case):
             with self.subTest(command=command):
                 self.assertNotEqual(self.env.run(command)["exit_code"], 0)
         self.assertFalse((HOME / "escape").exists() or Path("/private/tmp/ulpose-escape").exists())
+
+    def test_temporary_folder(self):
+        real = Path(os.confstr(65537)).resolve()  # what mktemp uses on a Mac: _CS_DARWIN_USER_TEMP_DIR
+        if HOME.resolve().is_relative_to(real.parent):
+            self.skipTest("ULPOSE_HOME is inside the Mac's temporary folder, where this does not work")
+        env = self.new(os="macos")
+        made = Path(self.out(f"d=$(mktemp -d -t {env.name}) && touch $d/f && echo $d", env))
+        self.assertTrue((made / "f").exists() and made.is_relative_to(env.dir.resolve()), made)
+        with tempfile.NamedTemporaryFile("w+", dir=real) as f:
+            f.write("private")
+            f.flush()
+            for command in (f"cat {f.name}", f"echo x > {f.name}", f"rm -f {f.name}", f"ls {real}", f"touch {real}/{env.name}"):
+                with self.subTest(command=command):
+                    self.assertNotEqual(env.run(command)["exit_code"], 0)
+            self.assertEqual(Path(f.name).read_text(), "private")
+        env.destroy()
+        self.assertEqual((made.exists(), list(real.glob(f"{env.name}*"))), (False, []))
+
+    def test_home_inside_the_temporary_folder(self):
+        with tempfile.TemporaryDirectory(dir=os.confstr(65537)) as d, unittest.mock.patch("ulpose.envs.HOME", Path(d)):
+            with self.new(os="macos", temp=True) as env:
+                self.out('realpath "$PWD"', env)  # looks at every parent folder, as Git and Node do
 
     def test_host_variables_stay_out(self):
         os.environ["ULPOSE_TEST_SECRET"] = "x"
@@ -363,6 +470,39 @@ class Projects(Case):
         self.assertEqual(project.test(self.dir, "linux")["status"], "error")
 
 
+class Dockerfiles(Case):
+    DOCKERFILE = """FROM alpine:3.22
+ENV GREETING="good  morning"
+WORKDIR /srv/app
+RUN adduser -D tester && cat /proc/sys/kernel/random/uuid > /step
+COPY . .
+RUN printf + >> code
+USER tester
+"""
+    CHECK = r"""echo "$GREETING|$PWD|$(id -u):$(id -g)|$HOME|$(ls .env check.sh code 2>/dev/null | tr '\n' ' ')|$(cat code)|$(cat /step)"; echo seen > /dev/stderr"""
+
+    def test_a_project_runs_in_the_image_that_it_describes(self):
+        for name, text in {"Dockerfile": self.DOCKERFILE, "check.sh": self.CHECK, ".dockerignore": "check.sh", ".env": "SECRET=1", "code": "one",
+                           "ulpose.json": '{"linux": {"image": "./Dockerfile", "test": "sh check.sh"}}'}.items():
+            (self.dir / name).write_text(text)
+        image = built(self.dir, "./Dockerfile", host.detect()["arch"])
+        self.addCleanup(images.remove, image)
+        self.addCleanup(images.remove, f"{image}-layers")
+        r = project.test(self.dir)
+        self.assertEqual((r["status"], r.get("image")), ("passed", "./Dockerfile"), r)
+        self.assertLess(r["prepare_seconds"], 0.5)  # the image was there already
+        seen, line = sorted(r["output"].splitlines(), key=len)  # stdout and stderr can arrive in any order
+        *found, step = line.split("|")
+        self.assertEqual((seen, found), ("seen", ["good  morning", "/srv/app", "1000:1000", "/home/tester", "check.sh code ", "one+"]))
+        (self.dir / "code").write_text("two")
+        (self.dir / "Dockerfile").write_text(self.DOCKERFILE + "USER 1234\n")
+        r = project.test(self.dir)
+        self.assertIn(f"good  morning|/srv/app|1234:0|/|check.sh code |two+|{step}\n", r.get("output", ""), r)  # RUN did not run again
+        (self.dir / "Dockerfile").write_text(self.DOCKERFILE + "RUN echo the reason; exit 7\n")
+        r = project.test(self.dir)
+        self.assertEqual((r["status"], "the reason" in r["reason"], r.get("exit_code")), ("error", True, None), r)
+
+
 @unittest.skipUnless(os.environ.get("ULPOSE_TEST_REMOTE"), "set ULPOSE_TEST_REMOTE to the user@host of a Linux machine with this one's architecture")
 class Remote(Case):
     def test_everything(self):
@@ -392,7 +532,9 @@ class LinuxHost(Case):
 podman catatonit netavark aardvark-dns nftables docker.io docker-cli tini iptables openssh-client openssh-server >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519 && cp /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys && ssh-keygen -A
 sed 's/^/127.0.0.1 /' /etc/ssh/ssh_host_ed25519_key.pub > /root/.ssh/known_hosts"""
-    CONTAINER_TESTS = "Linux Lifecycle.test_snapshots_are_independent Lifecycle.test_no_network Lifecycle.test_mounts Lifecycle.test_many_at_once"
+    CONTAINER_TESTS = "Linux " + " ".join("Lifecycle.test_" + t for t in (
+        "snapshots_are_independent", "no_network", "mounts", "many_at_once", "idle_environments_shut_down", "environments_of_a_killed_program_are_removed",
+        "images_with_their_own_user_and_start_command", "a_stopped_environment_is_not_a_failed_command")) + " Dockerfiles"
 
     def check(self, prepare, tests, count):
         env = self.new(image=prepared("cache-linux-host-tests", "debian:trixie-slim", "arm64", self.SETUP), profile="full")
@@ -403,10 +545,10 @@ sed 's/^/127.0.0.1 /' /etc/ssh/ssh_host_ed25519_key.pub > /root/.ssh/known_hosts
         self.assertNotIn("skipped", r["output"])
 
     def test_podman(self):
-        self.check("", self.CONTAINER_TESTS, 14)
+        self.check("", self.CONTAINER_TESTS, 19)
 
     def test_docker(self):
-        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 14)
+        self.check("chmod -x /usr/bin/podman; dockerd >/tmp/dockerd.log 2>&1 & while ! docker info >/dev/null 2>&1; do sleep 0.2; done", self.CONTAINER_TESTS, 19)
 
     def test_ssh(self):
         self.check("mkdir -p /run/sshd; /usr/sbin/sshd; export ULPOSE_TEST_REMOTE=root@127.0.0.1", "Remote", 1)

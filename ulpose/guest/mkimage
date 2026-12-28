@@ -5,7 +5,8 @@ set -e
 mkdir -p /lib/modules /in && mount --bind /tools/modules /lib/modules
 modprobe virtiofs && mount -t virtiofs in /in
 mount --bind /tools /.ulpose
-mke2fs -q -t ext4 -m 0 -J size=16 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard /dev/vda
+# -F: after a crash this starts over and finds its own unfinished disk, and mke2fs would wait for someone to confirm.
+mke2fs -F -q -t ext4 -m 0 -J size=16 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard /dev/vda
 mount -t ext4 -o noatime,noinit_itable /dev/vda /new
 first=1
 while read -r layer; do
