@@ -178,6 +178,15 @@ class Lifecycle(Case):
         with self.assertRaisesRegex(Error, "already"):
             env.snapshot(image)
 
+    def test_an_image_builder_that_crashes_starts_over(self):
+        name, run = f"t-{secrets.token_hex(3)}", images.vm.run_to_completion
+        images.boot_assets()  # these come from a builder too, but not from the one tested here
+        self.addCleanup(lambda: [images.path(name).with_suffix(s).unlink(missing_ok=True) for s in (".img", ".json")])
+        with unittest.mock.patch.object(images, "slug", return_value=name), \
+             unittest.mock.patch.object(images.vm, "run_to_completion", lambda d, _: (run(d, 60), run(d, 20))):  # the second start finds a used disk
+            images.ensure("busybox:1.37-musl", "arm64")
+        self.assertEqual(self.out("echo works", self.new(image=name, profile="minimal")), "works")
+
     def test_idle_environments_shut_down(self):
         env, temporary = self.new(**ALPINE, idle=2), self.new(**ALPINE, idle=2, temp=True)
         self.out("echo kept > /root/f", env)

@@ -119,6 +119,15 @@ class Parsing(unittest.TestCase):
             with self.assertRaises(Error):
                 images.Registry(ref)
 
+    def test_a_stuck_image_builder_shows_what_it_said_last(self):
+        stuck = mock.Mock(**{"wait.side_effect": subprocess.TimeoutExpired("vm", 9)})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(vm, "spawn", return_value=stuck):
+            (Path(d) / "console.log").write_text("Kernel panic")
+            (Path(d) / "vmm.log").touch()
+            with self.assertRaisesRegex(Error, "timed out after 9s:\nKernel panic"):
+                vm.run_to_completion(Path(d), 9)
+        stuck.kill.assert_called()
+
     def test_every_vm_has_its_own_hardware_address(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.object(vm, "HOME", Path(home)):
             seen = []

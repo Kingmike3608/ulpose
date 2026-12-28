@@ -58,7 +58,7 @@ flowchart TB
 4. Every command gets its own control group in the guest, which measures it and lets a timeout end everything it started.
 5. Hardware addresses are used again and again. macOS has 253 network addresses for virtual machines and reserves one for about an hour for each hardware address it sees, so a new one every time would run out after 253 environments in an hour.
 
-Images come from any OCI registry, such as Docker Hub. A throwaway VM unpacks the layers onto a disk, because a Mac cannot write ext4 and needs no root rights this way. When an environment stops or is saved as an image, the space of deleted files goes back to the Mac. That halved the Windows image, from 2 GB to 1 GB.
+Images come from any OCI registry, such as Docker Hub. A throwaway VM unpacks the layers onto a disk, because a Mac cannot write ext4 and needs no root rights this way. Disks use the `.cached` setting of Apple's framework: with its default, `.automatic`, parts of a guest's memory sometimes turned into zeros, and 15 of 41 such unpackings went wrong. With `.cached`, none of 42 did, at about the same speed. [Lima](https://github.com/lima-vm/lima/issues/1957) made the same change after its disks were damaged. When an environment stops or is saved as an image, the space of deleted files goes back to the Mac. That halved the Windows image of that time, from 2 GB to 1 GB.
 
 ## Memory
 

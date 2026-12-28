@@ -241,7 +241,8 @@ def ensure(ref, arch):
                 f.truncate(DISK_GB << 30)
             vm.configure(tmp, kernel=boot / "Image", initrd=boot / "initrd",
                          disks=[(tmp / "disk.img", False), (boot / "tools.img", True)], cpus=4, memory_mb=1024,
-                         guest_env={"U_BUILD": 1}, shares=[("in", tmp / "in", True)])
+                         guest_env={"U_BUILD": 1, "oops": "panic"},  # after a kernel error, start over instead of hanging
+                         shares=[("in", tmp / "in", True)])
             vm.run_to_completion(tmp, 600)
             save(name, tmp / "disk.img", {"ref": ref, "digest": digest, "arch": arch, "env": conf.get("Env") or [],
                                           "workdir": conf.get("WorkingDir") or "/", "parent": None})
