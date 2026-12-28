@@ -894,12 +894,15 @@ class Native(Env):
         private = [Path.home().resolve(), HOME.resolve(), *map(Path, ("/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders"))]
         tools = [p for p in (Path(x).resolve() for x in self.meta["path"].split(":") if x) if p not in private and any(p.is_relative_to(x) for x in private)]
         tools += [p.parent / "lib" for p in tools if p.name == "bin" and (p.parent / "lib").is_dir()]
+        user_dir = Path(os.confstr(65537)).resolve().parent  # _CS_DARWIN_USER_TEMP_DIR, which Python does not name
         quote = json.dumps  # sandbox profiles use the same string escapes
         (self.dir / "profile.sb").write_text("\n".join([
             "(version 1)", "(deny default)", '(import "system.sb")',
             "(allow process-fork)", "(allow process-exec*)", "(allow signal (target same-sandbox))", "(allow process-info* (target same-sandbox))",
             "(allow sysctl-read)", "(allow file-ioctl)", "(allow pseudo-tty)", "(allow ipc-posix-sem ipc-posix-shm)",
             "(allow file-read*)", *(f"(deny file-read* (subpath {quote(str(p))}))" for p in private), "(allow file-read-metadata)",
+            # Programs that ask macOS for the user's temporary folder get TMPDIR if they cannot see its parent. An environment inside it has to see it.
+            *([] if real.is_relative_to(user_dir) else [f"(if (defined? 'file-test-existence) (deny file-test-existence (literal {quote(str(user_dir))})))"]),
             *(f"(allow file-read* (subpath {quote(str(p))}))" for p in tools),
             f'(allow file-read* file-write* (subpath {quote(str(real))}))', f'(deny file-write* (literal {quote(str(real / "profile.sb"))}) (literal {quote(str(real / "env.json"))}))',
             '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))',

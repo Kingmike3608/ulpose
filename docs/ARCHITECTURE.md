@@ -100,6 +100,13 @@ Go, Python and hand-written test programs ran correctly. Drivers, installers tha
 
 Processes run on your own Mac in Apple's sandbox. They can write only inside the environment, and cannot read your home folder, other drives or temporary files, apart from command line tools in your `PATH`. This is quick, but it is your macOS version with your tools installed, so it cannot show what is missing on a clean Mac.
 
+Each environment has its own folder for temporary files, which is deleted with it, and `TMPDIR` points there. Many programs ignore `TMPDIR` and ask macOS for your temporary folder instead, such as `mktemp`, Apple's compilers and programs built on Foundation. The sandbox hides that folder, and macOS then answers with `TMPDIR`. Some programs still fail although they work on a real Mac:
+
+- **Programs that use `/tmp` or `/var/tmp` by name,** as zsh does for here-documents.
+- **Programs that ask for your temporary folder after something has removed `TMPDIR`,** as `env -i` does.
+- **Programs that need your cache folder** (`DARWIN_USER_CACHE_DIR`). macOS answers with an error. Clang and Swift then keep their cache in the environment's home folder, where it starts empty: the first Swift program in a new environment took 32 s to compile, the next one 0.6 s.
+- **Programs that ask for your temporary folder while `ULPOSE_HOME` is inside it.** It cannot be hidden then, because the environment could not find its own files either.
+
 ## Technologies considered
 
 | Technology | Decision |
