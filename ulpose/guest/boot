@@ -4,6 +4,7 @@ mount -t tmpfs -o mode=755,nosuid,nodev run /run
 mkdir -p /dev/pts /dev/shm
 mount -t devpts -o mode=620,ptmxmode=666 devpts /dev/pts
 mount -t tmpfs -o nosuid,nodev shm /dev/shm
+ln -s /proc/self/fd /dev/fd; ln -s fd/0 /dev/stdin; ln -s fd/1 /dev/stdout; ln -s fd/2 /dev/stderr  # udev would make these
 # Commands share a budget that keeps 64 MB back for the kernel and the control channel. Without it, a program that fills
 # the memory leaves the guest busy evicting and reloading its own code, and nothing can get through to stop the program.
 mount -t cgroup2 cgroup /sys/fs/cgroup && cd /sys/fs/cgroup && echo '+cpu +memory +pids' > cgroup.subtree_control

@@ -58,6 +58,10 @@ Possible settings are `test`, `setup`, `image`, `arch`, `profile`, `net`, `disk_
 
 Setup and test commands run with `set -eo pipefail`: the first part that fails stops the command and fails the test, so `pytest | tail` fails when pytest does. `cmd` on Windows has nothing like it, so parts of a Windows command must be joined with `&&`.
 
+To test in the image that the project's own `Dockerfile` describes, set `"image": "./Dockerfile"` for `linux`, or use `--image ./Dockerfile`. Commands then run as the file's `USER`, in its `WORKDIR` (or `/work`) and with its `ENV`. The detected setup is skipped, and project files that the image lacks are added before the test. ULPOSE builds the image inside an environment, keeps it, and repeats only the steps that a change affects. If a step fails, the result is an error with that step's output, not a failed test.
+
+The build gets the same files as a test: no `.git` folder, nothing that Git ignores and no likely secrets. The last stage counts and must contain a shell; its `ENTRYPOINT` and `CMD` are not used. Build arguments and build secrets are not supported. After `ulpose prune`, the next build downloads the current base image.
+
 ## Let an AI agent use it
 
 An agent with a shell, such as Claude Code or Codex, only needs to know the command. Put this in the project's `CLAUDE.md` or `AGENTS.md`:

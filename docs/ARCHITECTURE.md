@@ -60,6 +60,15 @@ flowchart TB
 
 Images come from any OCI registry, such as Docker Hub. A throwaway VM unpacks the layers onto a disk, because a Mac cannot write ext4 and needs no root rights this way. Disks use the `.cached` setting of Apple's framework: with its default, `.automatic`, parts of a guest's memory sometimes turned into zeros, and 15 of 41 such unpackings went wrong. With `.cached`, none of 42 did, at about the same speed. [Lima](https://github.com/lima-vm/lima/issues/1957) made the same change after its disks were damaged. When an environment stops or is saved as an image, the space of deleted files goes back to the Mac. That halved the Windows image of that time, from 2 GB to 1 GB.
 
+## Images from a Dockerfile
+
+With `"image": "./Dockerfile"`, [Buildah](https://buildah.io) builds the image inside a temporary environment, from the same files that a test gets. The result is saved like any other image. When a project file has changed, Buildah runs again and repeats only the steps that are affected.
+
+- **Linux hosts do the same, instead of calling `podman build` or `docker build`.** Those work on the host itself, where a Dockerfile reaches more than a container does. In tests, Podman let it read another image of the user, an archive in the host's file system and a service on the host's `127.0.0.1`. Docker let it read the service.
+- **In a container, Buildah needs more rights than a test.** It mounts file systems in a user namespace of its own, which AppArmor and Docker's filter for system calls forbid. So the builder runs without AppArmor and SELinux, and under Docker with a filter that also permits these calls. It gets no additional capabilities. Ubuntu lets only programs with an AppArmor profile do this, but its profile for `/usr/bin/buildah` also applies in the container. This was tested on Debian and Ubuntu, but not with SELinux.
+- **A build step cannot run 32-bit programs** with Docker on an x86_64 host.
+- **The layers are kept for each project folder,** unless they exceed 4 GB. A hostile version of a project can therefore influence later builds of the same project, but not those of others. `ulpose prune` deletes them.
+
 ## Memory
 
 Memory that a guest has touched never returns to macOS while the VM runs. Apple's balloon device does not change that. So the aim is that a guest touches as little as possible, and that idle environments shut down.
@@ -89,7 +98,7 @@ Tried and rejected, because each made ordinary work too slow or unreliable. Time
 
 A Linux host runs Linux targets in Podman, or in Docker if Podman is missing. Containers share the host's kernel, and have the limits of the profiles above.
 
-- **Commands run as root in `/work`, as in a microVM.** The image's own `USER` and `ENTRYPOINT` are not used. With them, some images could run nothing: curl's user may not create `/work`, and others take every command for their own options.
+- **Commands run as root in `/work`, as in a microVM.** The image's own `USER` and `ENTRYPOINT` are not used, except that images from a Dockerfile keep their `USER` and `WORKDIR`. With them, some images could run nothing: curl's user may not create `/work`, and others take every command for their own options.
 - **Idle containers shut down.** No process on the host watches them, so the container does it itself: its first process ends when no command has run for the idle time. A command counts as use until it ends, even if the program that started it was killed. A forwarded port counts until the container is stopped, and programs in the background do not count. Since the container decides, a hostile program can keep it running.
 - **There is no disk limit.** A container can fill the host's disk. `--disk`, `disk_gb` and `--nested` are refused rather than ignored.
 
@@ -172,7 +181,7 @@ Treat every environment as hostile. What that is worth depends on the backend.
 - **Files going in.** `push` follows `.gitignore` and holds back likely secrets such as `.env` and private keys, and names what it held back. A mounted folder is shared as it is.
 - **Files coming out.** The archive comes from the guest, so only what was asked for is accepted: no other paths, no links that lead elsewhere, no devices, and at most 4 GB.
 - **`--mount DIR:rw` trusts the guest with that folder,** including Git hooks and build scripts that you may run later. Mounts are read-only unless you add `:rw`.
-- **Project settings.** `ulpose.json` belongs to the project, so it cannot mount folders or choose a remote machine.
+- **Project settings.** `ulpose.json` belongs to the project, so it cannot mount folders or choose a remote machine. A `Dockerfile` runs only [inside an environment](#images-from-a-dockerfile).
 - **Secrets.** Your environment variables are not passed on unless you name them. Their values never appear in process lists or in the audit log. Commands do, so keep secrets out of those.
 - **Agents.** The MCP server copies files only from and to the folder given with `--root`.
 - **Audit log.** `~/.ulpose/audit.jsonl` records each command, copy, start and removal.

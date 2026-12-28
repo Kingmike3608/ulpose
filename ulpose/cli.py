@@ -1,5 +1,6 @@
 """Command line interface."""
 import argparse
+import contextlib
 import json
 import os
 import shlex
@@ -79,8 +80,7 @@ def images_(a):
         for name in a.remove:
             if name not in images.available():
                 raise Error(f"no image named {name}")
-            images.path(name).unlink(missing_ok=True)
-            images.path(name).with_suffix(".json").unlink()
+            images.remove(name)
         return
     _table([{**images.info(n), "source": images.info(n).get("ref") or images.info(n).get("container")} for n in images.available()], "name", "arch", "source", "created")
 
@@ -131,8 +131,8 @@ def prune(a):
     envs.collect_garbage()
     for name in images.available():
         if name.startswith("cache-"):
-            images.path(name).unlink(missing_ok=True)
-            images.path(name).with_suffix(".json").unlink()
+            with contextlib.suppress(Error):  # still in use
+                images.remove(name)
     shutil.rmtree(envs.HOME / "cache", ignore_errors=True)
     in_use = "".join(p.read_text() for p in envs.HOME.glob("envs/*/vm.json"))
     current = images.boot_assets() if any((envs.HOME / "boot").glob("*")) else None
@@ -167,7 +167,7 @@ def main(argv=None):
     def options(s, os_default="linux"):
         s.add_argument("--os", default=os_default)
         s.add_argument("--arch", choices=("arm64", "x86_64"))
-        s.add_argument("--image", help="any OCI image, such as node:lts-slim, or a saved snapshot")
+        s.add_argument("--image", help="any OCI image, such as node:lts-slim, a saved snapshot or, for tests, the project's ./Dockerfile")
         s.add_argument("--profile", choices=tuple(envs.PROFILES), default="standard", help="memory and CPU limits")
         s.add_argument("--no-net", action="store_true", help="no network access at all")
         s.add_argument("--backend", help="force one of the backends that `ulpose doctor` lists")
