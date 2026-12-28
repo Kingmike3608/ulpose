@@ -7,6 +7,7 @@ name = "ulpose"
 version = "0.1.0"
 description = "Lightweight cross-platform test environments for developers and AI agents"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = []
 

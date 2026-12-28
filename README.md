@@ -146,3 +146,7 @@ python3 -m unittest tests.test_unit                   # fast, no environments
 python3 -m unittest tests.test_integration            # real environments, a few minutes
 ulpose bench
 ```
+
+## Licence
+
+[MIT](LICENSE). The systems and programs that ULPOSE downloads have their own licences.

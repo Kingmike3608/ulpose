@@ -189,7 +189,7 @@ Treat every environment as hostile. What that is worth depends on the backend.
 
 ## Licences
 
-- ULPOSE contains no third-party code. On first use it downloads Alpine Linux, the images you ask for, and Debian's Wine packages, each under its own licence. The changes to Wine are made on your machine.
+- ULPOSE is under the [MIT licence](../LICENSE) and contains no third-party code. On first use it downloads Alpine Linux, the images you ask for, and Debian's Wine packages, each under its own licence. The changes to Wine are made on your machine.
 - Windows is not included, and Wine needs no Windows licence. A real Windows VM would need one.
 - Apple's licence for macOS allows [up to two extra copies in virtual machines](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf) on a Mac you own or control, for purposes that include development and testing. A macOS VM backend would have to respect that limit.
 
