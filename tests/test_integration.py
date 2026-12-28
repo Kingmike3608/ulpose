@@ -398,6 +398,28 @@ class MacOS(Case):
                 self.assertNotEqual(self.env.run(command)["exit_code"], 0)
         self.assertFalse((HOME / "escape").exists() or Path("/private/tmp/ulpose-escape").exists())
 
+    def test_temporary_folder(self):
+        real = Path(os.confstr(65537)).resolve()  # what mktemp uses on a Mac: _CS_DARWIN_USER_TEMP_DIR
+        if HOME.resolve().is_relative_to(real.parent):
+            self.skipTest("ULPOSE_HOME is inside the Mac's temporary folder, where this does not work")
+        env = self.new(os="macos")
+        made = Path(self.out(f"d=$(mktemp -d -t {env.name}) && touch $d/f && echo $d", env))
+        self.assertTrue((made / "f").exists() and made.is_relative_to(env.dir.resolve()), made)
+        with tempfile.NamedTemporaryFile("w+", dir=real) as f:
+            f.write("private")
+            f.flush()
+            for command in (f"cat {f.name}", f"echo x > {f.name}", f"rm -f {f.name}", f"ls {real}", f"touch {real}/{env.name}"):
+                with self.subTest(command=command):
+                    self.assertNotEqual(env.run(command)["exit_code"], 0)
+            self.assertEqual(Path(f.name).read_text(), "private")
+        env.destroy()
+        self.assertEqual((made.exists(), list(real.glob(f"{env.name}*"))), (False, []))
+
+    def test_home_inside_the_temporary_folder(self):
+        with tempfile.TemporaryDirectory(dir=os.confstr(65537)) as d, unittest.mock.patch("ulpose.envs.HOME", Path(d)):
+            with self.new(os="macos", temp=True) as env:
+                self.out('realpath "$PWD"', env)  # looks at every parent folder, as Git and Node do
+
     def test_host_variables_stay_out(self):
         os.environ["ULPOSE_TEST_SECRET"] = "x"
         self.assertNotIn("ULPOSE_TEST_SECRET", self.out("env"))

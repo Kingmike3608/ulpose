@@ -128,6 +128,13 @@ What cannot work there, although it works on your Mac:
 - **A sandbox inside the sandbox,** for example with `sandbox-exec`.
 - **Disk images.** `hdiutil create` and `hdiutil attach` need system services that also control your real drives. `hdiutil makehybrid` works.
 
+Each environment has its own folder for temporary files, which is deleted with it, and `TMPDIR` points there. Many programs ignore `TMPDIR` and ask macOS for your temporary folder instead, such as `mktemp`, Apple's compilers and programs built on Foundation. The sandbox hides that folder, and macOS then answers with `TMPDIR`. Some programs still fail although they work on a real Mac:
+
+- **Programs that use `/tmp` or `/var/tmp` by name,** as zsh does for here-documents.
+- **Programs that ask for your temporary folder after something has removed `TMPDIR`,** as `env -i` does.
+- **Programs that need your cache folder** (`DARWIN_USER_CACHE_DIR`). macOS answers with an error. Clang and Swift then keep their cache in the environment's home folder, where it starts empty: the first Swift program in a new environment took 32 s to compile, the next one 0.6 s.
+- **Programs that ask for your temporary folder while `ULPOSE_HOME` is inside it.** It cannot be hidden then, because the environment could not find its own files either.
+
 ## Technologies considered
 
 | Technology | Decision |
