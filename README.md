@@ -54,7 +54,7 @@ To adjust this, add an `ulpose.json` to the project:
 }
 ```
 
-Possible settings are `test`, `setup`, `image`, `arch`, `profile`, `net`, `disk_gb` and `real`. An empty `setup` skips the detected one.
+Possible settings are `test`, `setup`, `image`, `arch`, `profile`, `net`, `disk_gb` and `real`. An empty `setup` skips the detected one. Only virtual machines have a disk limit, so `disk_gb` is refused for everything except Linux and Windows targets on a Mac.
 
 Setup and test commands run with `set -eo pipefail`: the first part that fails stops the command and fails the test, so `pytest | tail` fails when pytest does. `cmd` on Windows has nothing like it, so parts of a Windows command must be joined with `&&`.
 
