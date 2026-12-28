@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from . import Error, host, images, vm
@@ -97,6 +98,7 @@ class Env:
     """One environment. Use Env.create() or Env.get(); as a context manager a temporary one destroys itself."""
     tar = "tar"
     scratch = "/tmp"
+    claim = None
 
     def __init__(self, meta):
         self.meta, self.name, self.dir = meta, meta["name"], HOME / "envs" / meta["name"]
@@ -124,10 +126,15 @@ class Env:
         except FileExistsError:
             raise Error(f"environment {name} already exists") from None
         try:
+            if temp:
+                with suppress(ImportError, OSError):  # Windows and some network drives have no such locks
+                    env._claim()
+                    env.meta["claimed"] = True  # see collect_garbage
             env._create(h, mount=mount, disk_gb=disk_gb, nested=nested)
             env._save()
         except BaseException:
             shutil.rmtree(env.dir, ignore_errors=True)
+            env._release()
             raise
         audit("create", name, **{k: env.meta[k] for k in ("os", "arch", "image", "backend", "net")}, mount=mount)
         return env
@@ -165,7 +172,23 @@ class Env:
     def _save(self):
         tmp = self.dir / "env.json.tmp"
         tmp.write_text(json.dumps(self.meta, indent=1))
-        tmp.rename(self.dir / "env.json")  # atomic, because other processes list environments at any time
+        tmp.replace(self.dir / "env.json")  # atomic, because other processes list environments at any time
+
+    def _claim(self, alone=False):
+        """Locks the folder until this process ends, however that happens. Locking it alone fails while another owner lives."""
+        import fcntl  # POSIX only, see vm.lock
+
+        self.claim = os.open(self.dir, os.O_RDONLY)
+        try:
+            fcntl.flock(self.claim, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except OSError:
+            self._release()
+            raise
+
+    def _release(self):
+        if self.claim is not None:
+            os.close(self.claim)
+            self.claim = None
 
     def __enter__(self):
         return self
@@ -295,11 +318,12 @@ c=0; [ ! -e {saved} ] || read -r c < {saved}; [ $r = 0 ] && [ "${{c#0}}" = "$c" 
                 p.wait()
         seconds = time.monotonic() - began
         code = p.returncode
-        if code == 255 and not timed_out and self.meta["backend"] == "microvm":
+        if code and not timed_out and (self.meta["backend"] == "container" or code == 255 and self.meta["backend"] == "microvm"):
             if self.state() != "running":
                 raise Error(f"{self.name} stopped while the command was running\n{self.logs()[-2000:]}")
-            # ssh also answers 255 when the shell around the command was killed, and then its children are still running.
-            self._kill(run_id)
+            if self.meta["backend"] == "microvm":
+                # ssh also answers 255 when the shell around the command was killed, and then its children are still running.
+                self._kill(run_id)
         if code < 0:
             code = 128 - code  # killed locally (native backend): report it the way a shell would
         try:
@@ -468,9 +492,12 @@ i=0; while [ ! -S /tmp/.X11-unix/X0 ]; do i=$((i+1)); [ $i -gt 100 ] && cat /tmp
     # ---- the end --------------------------------------------------------------------------------------------
 
     def destroy(self):
-        self._destroy()
-        if self.dir.exists():
-            shutil.rmtree(self.dir)
+        try:
+            self._destroy()
+            if self.dir.exists():
+                shutil.rmtree(self.dir)
+        finally:
+            self._release()
         audit("destroy", self.name)
 
 
@@ -519,10 +546,16 @@ def _secret(name):
 
 
 def collect_garbage():
-    """Removes temporary environments whose owner died before destroying them."""
+    """Removes temporary environments whose owner died before destroying them. Those on a real machine stay: it may be out of reach,
+    and the process numbers kept there may belong to other programs since it was restarted."""
     for env in Env.list():
-        if env.meta["temp"] and time.time() - env.meta["created"] > 300 and env.state() in ("stopped", "missing"):
-            env.destroy()
+        if env.meta["temp"] and not getattr(env, "target", None):
+            with suppress(Error, OSError, ImportError):  # its owner lives, someone else is removing it, or that is not possible right now
+                if env.meta.get("claimed"):
+                    env._claim(alone=True)
+                elif time.time() - env.meta["created"] < 300 or env.state() not in ("stopped", "missing"):
+                    continue  # an older version made it, or a system without such locks: its owner may live as long as it runs
+                env.destroy()
 
 
 def strict(command, target):
@@ -812,6 +845,8 @@ def _private_bytes(path):
 
 class Container(Env):
     def _create(self, h, mount, disk_gb, nested):
+        if disk_gb or nested:
+            raise Error("container environments have no disk limit and no nested virtualization")
         m = self.meta
         m["cli"] = h["container_cli"]
         ref = resolve_image(m["image"], m["arch"])
@@ -822,7 +857,9 @@ class Container(Env):
             ref = f"{'docker.io' if reg.host == 'registry-1.docker.io' else reg.host}/{reg.repo}" + ("@" if reg.want.startswith("sha256:") else ":") + reg.want
         m["container"] = f"ulpose-{self.name}"
         cap, cpus = PROFILES[m["profile"]]
-        args = ["--name", m["container"], "--hostname", self.name, "--init", "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
+        # As root and without the image's own start command, like in a microVM: both can keep every command from running.
+        args = ["--name", m["container"], "--hostname", self.name, "--init", "--user", "0", "--entrypoint", "sh",
+                "--memory", f"{cap}m", "--cpus", str(min(cpus, h["cpus"])),
                 "--pids-limit", "4096", "--security-opt", "no-new-privileges",
                 "--platform", "linux/" + {"arm64": "arm64", "x86_64": "amd64"}[m["arch"]]]
         if not m["net"]:
@@ -830,7 +867,20 @@ class Container(Env):
         if mount:
             path, _, mode = mount.partition(":")
             args += ["--volume", f"{Path(path).resolve()}:{m['workdir']}:{'rw' if mode == 'rw' else 'ro'}"]
-        self._cli("run", "--detach", *args, ref, "sleep", "infinity")
+        self._save()  # if this process is killed now, others can still find the container
+        self._cli("run", "--detach", *args, ref, "-c", self._first_process())
+
+    def _first_process(self):
+        """Script that ends once no command has used the container for a while, which stops the container. Every command leaves an empty
+        file named after its process (see argv), and the file is removed when that process has ended. The container waits for `sleep`
+        and not for the loop, because a shell gives up when it cannot start another process, and a program inside can cause that."""
+        idle = self.meta["idle"]
+        step = max(1, idle // 60)
+        watch = f"""(n=0; while sleep {step}; do n=$((n + {step})); for f in /dev/shm/ulpose-*; do
+[ -e "$f" ] || continue; n=0; [ -d "/proc/${{f##*-}}" ] || rm -f "$f"; done; [ $n -ge {idle} ] && kill $$; done) &
+""" if idle > 0 else ""
+        # These would claim that a display and Wine still run, although they ended with the container.
+        return "rm -rf /tmp/.X11-unix /tmp/.X0-lock /run/wine\n" + watch + "exec sleep infinity"
 
     def _cli(self, *args):
         r = subprocess.run([self.meta["cli"], *args], capture_output=True, text=True)
@@ -839,7 +889,8 @@ class Container(Env):
         return r.stdout.strip()
 
     def argv(self, script, tty=False):
-        return [self.meta["cli"], "exec", "-i", *(["-t"] if tty else []), self.meta["container"], "sh", "-c", script]
+        used = "{ true > /dev/shm/ulpose-$$; } 2>/dev/null\n" if self.meta["idle"] > 0 else ""
+        return [self.meta["cli"], "exec", "-i", *(["-t"] if tty else []), self.meta["container"], "sh", "-c", used + script]
 
     def state(self):
         r = subprocess.run([self.meta["cli"], "inspect", "--format", "{{.State.Running}}", self.meta["container"]], capture_output=True, text=True)
@@ -874,23 +925,23 @@ class Container(Env):
         audit("snapshot", self.name, image=image)
 
     def forward(self, port, local=None):
+        self._posix("true > /dev/shm/ulpose-1")  # process 1 never ends, so the container stays, as a microVM does while its tunnel is open
         ip = self._cli("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", self.meta["container"])
         if not ip:
             raise Error("this container has no reachable address; rootless Podman and --net none do not provide one")
         return f"{ip}:{port}"
 
     def logs(self):
-        return self._cli("logs", self.meta["container"])
+        return subprocess.run([self.meta["cli"], "logs", self.meta["container"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
 
     def stats(self):
-        if self.state() != "running":
+        try:  # it can stop or be removed at any time
+            pid = self._cli("inspect", "--format", "{{.State.Pid}}", self.meta["container"])
+            group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[-1]
+            base = next(d for d in (Path("/sys/fs/cgroup" + group), Path("/sys/fs/cgroup" + group).parent) if (d / "memory.current").exists())
+            return {"memory_mb": round(int((base / "memory.current").read_text()) / 2**20, 1), "peak_memory_mb": round(int((base / "memory.peak").read_text()) / 2**20, 1)}
+        except (Error, OSError, StopIteration):
             return {}
-        pid = self._cli("inspect", "--format", "{{.State.Pid}}", self.meta["container"])
-        group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[-1]
-        base = next((d for d in (Path("/sys/fs/cgroup" + group), Path("/sys/fs/cgroup" + group).parent) if (d / "memory.current").exists()), None)
-        if not base:
-            return {}
-        return {"memory_mb": round(int((base / "memory.current").read_text()) / 2**20, 1), "peak_memory_mb": round(int((base / "memory.peak").read_text()) / 2**20, 1)}
 
 
 # ---- macOS on macOS, confined by the system sandbox ---------------------------------------------------------
@@ -901,8 +952,8 @@ class Native(Env):
     files are unreadable. Command line tools in the user's PATH stay readable, even those in the home folder."""
 
     def _create(self, h, mount, disk_gb, nested):
-        if mount or nested:
-            raise Error("native macOS environments copy files in; they have no mounts and no nested virtualization")
+        if mount or nested or disk_gb:
+            raise Error("native macOS environments copy files in; they have no mounts, no disk limit and no nested virtualization")
         real = self.dir.resolve()
         self.meta["workdir"] = str(real / "work")
         for d in ("work", "home", "tmp"):
@@ -958,8 +1009,8 @@ class Remote(Env):
             raise Error(f"the remote of {self.name} is no longer configured")
 
     def _create(self, h, mount, disk_gb, nested):
-        if mount or nested:
-            raise Error("remote environments copy files in; they have no mounts and no nested virtualization")
+        if mount or nested or disk_gb:
+            raise Error("remote environments copy files in; they have no mounts, no disk limit and no nested virtualization")
         base = f"ulpose-envs/{self.name}"
         r = self._posix(f"mkdir {base.replace('/', chr(92))}" if self.meta["os"] == "windows" else f"umask 077; mkdir -p {base}/work {base}/tmp && cd {base} && pwd", 30)
         if r.returncode:

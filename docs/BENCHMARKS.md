@@ -16,7 +16,7 @@ Times are medians of 3 runs, in milliseconds.
 | Windows x86_64 (Wine) | 35 | 2930 | 519 | 440 | 1.6 | 1.2 | 326 | 2608 | 1737 | 1586 |
 | macOS sandbox | 14 | 45 | 25 | - | 0 | - | - | - | - | - |
 | Conventional Debian VM, for comparison | 27 | 2144 | 6.6 | 243 | 8.5 | 1.2 | 890 | 1734 | 1268 | 877 |
-| Container, Alpine (inside a Linux environment) | 436 | 536 | 97 | 0.3 | - | - | 74 | 135 | - | - |
+| Container, Alpine (inside a Linux environment) | 436 | 536 | 97 | 0.6 | - | - | 74 | 135 | - | - |
 
 - **create to first command** starts with nothing but the downloaded image, and ends when the first command has finished.
 - **command** is the time for one more command that does nothing.
@@ -24,7 +24,7 @@ Times are medians of 3 runs, in milliseconds.
 - **disk** is what the environment adds to its image.
 - **suspend** keeps programs running where they were. After resuming, a virtual machine uses all of its memory limit. Both times depend on how busy the SSD is: five more runs of the Debian environment gave medians of 1.1 and 0.7 seconds.
 - **Conventional Debian VM** has its own kernel, systemd and OpenSSH, as a normal installation would. It uses the same hypervisor, and starts from a copy-on-write disk as well.
-- **Container** ran in Podman inside a Linux environment, because a Mac needs a VM for containers anyway. Its memory leaves out Podman and that VM, so do not compare it with the others.
+- **Container** ran in Podman inside a Linux environment, because a Mac needs a VM for containers anyway. Its memory leaves out Podman and that VM, so do not compare it with the others. It was measured again on 2026-12-24, after idle containers had learned to shut down: 0.6 MB instead of 0.3 MB, while the times stayed the same.
 
 ## Speed of programs
 

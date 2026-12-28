@@ -85,6 +85,16 @@ Tried and rejected, because each made ordinary work too slow or unreliable. Time
 | Limit the file cache while a command runs (`memory.high`) | Copying 9,000 files took 8.0 s instead of 4.2 s |
 | Kill programs earlier when memory gets short (`min_ttl_ms`) | Also killed harmless programs |
 
+## Containers on Linux hosts
+
+A Linux host runs Linux targets in Podman, or in Docker if Podman is missing. Containers share the host's kernel, and have the limits of the profiles above.
+
+- **Commands run as root in `/work`, as in a microVM.** The image's own `USER` and `ENTRYPOINT` are not used. With them, some images could run nothing: curl's user may not create `/work`, and others take every command for their own options.
+- **Idle containers shut down.** No process on the host watches them, so the container does it itself: its first process ends when no command has run for the idle time. A command counts as use until it ends, even if the program that started it was killed. A forwarded port counts until the container is stopped, and programs in the background do not count. Since the container decides, a hostile program can keep it running.
+- **There is no disk limit.** A container can fill the host's disk. `--disk`, `disk_gb` and `--nested` are refused rather than ignored.
+
+Whoever creates a temporary environment holds a lock on its folder, which the system releases however that program ends. Temporary environments without an owner are removed whenever an environment is created, and by `ulpose prune`. This is the same for microVMs and the macOS sandbox, but temporary environments on a remote machine stay. Older versions of ULPOSE do not lock theirs, so those are removed only once they have stopped and are more than five minutes old.
+
 ## Windows
 
 Windows programs run under Wine 10 in the x86_64 Linux VM, and Rosetta translates both. That needs no Windows licence, but it tests Wine, not Windows. Every result says so, and `--real` refuses it.
@@ -147,6 +157,7 @@ Treat every environment as hostile. What that is worth depends on the backend.
 | Separate kernel | yes | no | no | separate machine |
 | Reads your files | only a folder you mount | system files and tools in `PATH` | only a folder you mount | none of this Mac's |
 | Memory, CPU and process limits | yes | no | yes | no |
+| Disk limit | yes | no | no | no |
 | Network switch | yes | yes | yes | no |
 
 - **Run code you distrust in a microVM.** The macOS sandbox and containers share your kernel. A remote gives commands your full account on that machine.

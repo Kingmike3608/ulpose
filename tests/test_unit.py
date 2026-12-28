@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -57,6 +58,39 @@ class Selection(unittest.TestCase):
             host.select(MAC, "beos", "arm64")
         with self.assertRaises(Error):
             host.select(MAC, "linux", "arm64", backend="firecracker")
+
+
+class Environments(unittest.TestCase):
+    def test_limits_that_a_backend_does_not_have_are_refused(self):
+        for backend in (envs.Container, envs.Native, envs.Remote):
+            for option in ({"disk_gb": 20}, {"nested": True}):
+                env = backend({"name": "x", "backend": "remote:x"})
+                with self.subTest(backend=backend.__name__, **option), self.assertRaisesRegex(Error, "no disk limit and no nested virtualization"):
+                    env._create(LINUX, **{"mount": None, "disk_gb": None, "nested": False, **option})
+
+    def test_only_abandoned_environments_are_garbage(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(envs, "HOME", Path(home)):
+            envs.set_remote("pc", "me@pc", "linux", "arm64")
+            with mock.patch.object(host, "detect", return_value=MAC):
+                owned = envs.Env.create(os="macos", name="owned", temp=True)
+            locked = {"claimed": True}
+            for name, backend, change in (("abandoned", "native", locked), ("permanent", "native", {"temp": False}),
+                                          ("on-pc", "remote:pc", locked), ("on-forgotten-pc", "remote:gone", locked),
+                                          # an older version made these, and locked nothing
+                                          ("old-running", "native", {}), ("old-gone", "remote:gone", {}), ("old-new", "remote:gone", {"created": time.time()})):
+                env = envs.BACKENDS[backend.split(":")[0]]({"name": name, "backend": backend, "temp": True, "created": 0, **change})
+                env.dir.mkdir()
+                env._save()
+            envs.collect_garbage()
+            self.assertEqual([e.name for e in envs.Env.list()], ["old-new", "old-running", "on-pc", "owned", "permanent"])
+            owned._release()  # as the system does when a process ends
+            envs.collect_garbage()
+            self.assertEqual([e.name for e in envs.Env.list()], ["old-new", "old-running", "on-pc", "permanent"])
+
+    def test_a_container_may_disappear_while_it_is_listed(self):
+        env = envs.Container({"name": "x", "cli": "false", "container": "x"})
+        with mock.patch.object(env, "state", return_value="running"):  # it was, a moment ago
+            self.assertEqual(env.stats(), {})
 
 
 class Files(unittest.TestCase):
