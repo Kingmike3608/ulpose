@@ -150,7 +150,7 @@ Treat every environment as hostile. What that is worth depends on the backend.
 | Network switch | yes | yes | yes | no |
 
 - **Run code you distrust in a microVM.** The macOS sandbox and containers share your kernel. A remote gives commands your full account on that machine.
-- **Network.** It is on by default, because installing packages needs it. An environment can then reach the internet, your local network, and services on your Mac that listen on all interfaces. It cannot reach services bound to `127.0.0.1`, or other environments. `--no-net` removes the network device.
+- **Network.** It is on by default, because installing packages needs it. An environment can then reach the internet, your local network, and services on your Mac that listen on all interfaces. A virtual machine cannot reach services bound to `127.0.0.1`, or other environments. A container can reach other containers. The macOS sandbox shares your Mac's network, so it can reach other environments and services bound to `127.0.0.1`, for example a development database without a password. ULPOSE does not block that, because tests that start their own server use the same address. `--no-net` turns the network off.
 - **Files going in.** `push` follows `.gitignore` and holds back likely secrets such as `.env` and private keys, and names what it held back. A mounted folder is shared as it is.
 - **Files coming out.** The archive comes from the guest, so only what was asked for is accepted: no other paths, no links that lead elsewhere, no devices, and at most 4 GB.
 - **`--mount DIR:rw` trusts the guest with that folder,** including Git hooks and build scripts that you may run later. Mounts are read-only unless you add `:rw`.

@@ -133,7 +133,7 @@ This uses your own SSH keys and settings. It works with Linux machines. Windows 
 
 Virtual machines have their own kernel and see none of your files unless you mount them. The macOS sandbox and containers are weaker, so run code you do not trust on a Linux or Windows target on a Mac.
 
-With the network on, which is the default, an environment can also reach your local network and services on your Mac that listen on all interfaces. [More about security](docs/ARCHITECTURE.md#security)
+With the network on, which is the default, an environment can also reach your local network and services on your Mac that listen on all interfaces. The macOS sandbox even reaches those that only your Mac itself can use, such as a local database. [More about security](docs/ARCHITECTURE.md#security)
 
 ## Develop
 
