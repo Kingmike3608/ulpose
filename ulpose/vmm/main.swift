@@ -144,9 +144,9 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
     func start() {
         if FileManager.default.fileExists(atPath: state.path) {
             vm.restoreMachineStateFrom(url: state) { err in
+                if let err { fail("restore failed: \(err)") }  // nothing has run, so the state still fits the disk: it stays for another try
                 // A saved state matches the disk only once; a second restore would corrupt it.
                 try? FileManager.default.removeItem(at: self.state)
-                if let err { fail("restore failed: \(err)") }
                 self.vm.resume { if case .failure(let e) = $0 { fail("resume failed: \(e)") } }
             }
         } else {

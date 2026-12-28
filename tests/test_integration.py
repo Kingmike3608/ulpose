@@ -167,6 +167,20 @@ class Lifecycle(Case):
         self.out(f"kill -0 {pid}", env)
         self.assertLess(abs(int(self.out("date +%s", env)) - time.time()), 3)
 
+    def test_a_failed_resume_loses_nothing(self):
+        env = self.new(**ALPINE)
+        pid = env.spawn("sleep 1000")["pid"]
+        env.suspend()
+        saved = env.dir / "state.vzsave"
+        saved.chmod(0)  # macOS refuses to open it with the same error while the screen is locked
+        with self.assertRaisesRegex(Error, "still saved"):
+            env.run("true")
+        saved.chmod(0o600)
+        self.out(f"kill -0 {pid} && echo kept > /root/f", env)
+        env.suspend()
+        env.stop()  # gives up the program
+        self.assertEqual(self.out("cat /root/f", env), "kept")
+
     def test_snapshots_are_independent(self):
         env, image = self.new(**ALPINE), f"t-{secrets.token_hex(3)}"
         self.out("echo one > /root/f", env)

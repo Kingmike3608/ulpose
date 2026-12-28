@@ -68,6 +68,7 @@ Memory that a guest has touched never returns to macOS while the VM runs. Apple'
 - **Memory is not zeroed when it is allocated** (`init_on_alloc=0`), which saves 18 MB in an idle guest.
 - **Commands share a budget 64 MB below the total.** In a 256 MB guest, a program that ate all memory left the kernel reloading its own code for seconds, and nothing could reach the guest to stop the program. With the budget it is killed within 0.3 s.
 - **Idle environments shut down, they are not suspended.** A resumed VM occupies its full memory limit, a fresh start does not, and it takes only 0.6 seconds. Suspending is there for when processes must survive.
+- **A suspended environment never starts without its programs.** macOS often refuses to open the saved state while the Mac's screen is locked. [A developer explains](https://developer.apple.com/forums/thread/782007) that the keychain protects it. You then get an error, and the state stays for another try. `ulpose stop` gives up the programs and keeps the files.
 - **About half of an idle guest is the Linux kernel itself.** Much less than what is listed in the benchmarks would need a different kernel build.
 
 | Profile | Memory limit | CPUs |

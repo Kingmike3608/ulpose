@@ -1,5 +1,6 @@
 """Environment lifecycle. A backend only starts, stops and runs a shell script; everything else is built on that."""
 import ctypes
+import errno
 import fnmatch
 import hashlib
 import io
@@ -614,8 +615,10 @@ class MicroVM(Env):
                 while chunk := s.recv(4096):
                     reply += chunk
             return json.loads(reply) if reply else {}
-        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
-            return None
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN):  # it can exit at any moment
+                return None
+            raise
 
     def state(self):
         if self._control("status") is not None:
@@ -635,11 +638,14 @@ class MicroVM(Env):
         with lock(f"env-{self.name}"):
             if self.state() == "running":
                 return
-            resuming = (self.dir / "state.vzsave").exists()
+            resuming = self.state() == "suspended"
             if not self._boot():
-                # A saved state can become unusable, for example after a macOS update. The disk is still good.
-                if not (resuming and self._boot()):
-                    raise Error(f"{self.name} did not start:\n{self.logs()[-3000:]}")
+                if self.state() == "suspended":  # never start afresh unasked: that would lose the programs
+                    raise Error(f"""{self.name} cannot be resumed now, but its programs are still saved.
+This can happen while the Mac's screen is locked: unlock it and try again.
+If it keeps failing, for example after a macOS update, `ulpose stop {self.name}` gives up the programs and keeps the files.
+{self.logs()[-1000:]}""")
+                raise Error(f"{self.name} did not {'resume' if resuming else 'start'}:\n{self.logs()[-3000:]}")
             if self.meta.pop("grow", None):
                 self._posix("/.ulpose/bin/resize2fs /dev/vda")
                 self._save()
@@ -680,6 +686,8 @@ class MicroVM(Env):
 
     def suspend(self):
         """Saves memory and processes to disk. Resuming needs the full memory cap, unlike a fresh start."""
+        if self.state() == "running":
+            self._posix("/.ulpose/bb/sync")  # so that `stop` can give up the saved memory without losing files
         r = self._control("suspend")
         if r is None:
             raise Error(f"{self.name} is not running")

@@ -1,4 +1,5 @@
 """Fast checks that start no environment, so they run on any OS."""
+import errno
 import io
 import json
 import os
@@ -142,6 +143,11 @@ class Parsing(unittest.TestCase):
             with self.assertRaisesRegex(Error, "timed out after 9s:\nKernel panic"):
                 vm.run_to_completion(Path(d), 9)
         stuck.kill.assert_called()
+
+    def test_a_helper_that_exits_while_it_is_asked_has_stopped(self):
+        with mock.patch.object(envs, "socket") as s:
+            s.socket.return_value.__enter__.return_value.sendall.side_effect = OSError(errno.ENOTCONN, "Socket is not connected")
+            self.assertIsNone(envs.MicroVM({"name": "x"})._control("status"))
 
     def test_every_vm_has_its_own_hardware_address(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.object(vm, "HOME", Path(home)):
