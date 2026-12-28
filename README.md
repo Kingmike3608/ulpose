@@ -12,7 +12,7 @@ On an Apple silicon Mac:
 |---|---|---|
 | Linux, arm64 | One small virtual machine per environment | It works on that Linux distribution |
 | Linux, x86_64 | The same, with programs translated by Rosetta | The same, though timing and low-level CPU features differ |
-| Windows, x86_64 | Wine inside a Linux virtual machine, 64-bit programs only | It works in Wine. **This is not real Windows** |
+| Windows, x86_64 | Wine inside a Linux virtual machine. 32-bit programs work too, but run slower | It works in Wine. **This is not real Windows** |
 | macOS | Sandboxed processes on your own Mac | It works on your Mac. This is not a clean installation |
 
 Virtual machines with real Windows or a clean macOS are not built. For those, connect a real machine over SSH.

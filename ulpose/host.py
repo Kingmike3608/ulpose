@@ -77,7 +77,7 @@ def routes(h, target, arch, remotes=()):
     elif target == "windows":
         if arch == "x86_64":
             backend, _, missing, _ = _linux(h, arch)
-            add(backend, "compatibility-layer", missing, WINE + ("; 32-bit programs do not run" if h["os"] == "macos" else ""))
+            add(backend, "compatibility-layer", missing, WINE)
         add("windows-vm", "virtualized", "a Windows VM backend (not built): Windows 11 needs a licence, 64 GB of disk and 4 GB of RAM")
     elif target == "macos":
         if h["os"] == "macos":

@@ -28,23 +28,24 @@ Times are medians of 3 runs, in milliseconds.
 
 ## Speed of programs
 
-The same Go program for every target. Times are medians of 5 runs, in milliseconds.
+The same Go program for every target. Times are medians of 5 runs, in milliseconds. Measured again on 2026-12-25, when 32-bit programs were added.
 
 | Where | allocate | compute | disk | spawn | peak MB | peak MB on this Mac |
 |---|---:|---:|---:|---:|---:|---:|
-| this Mac, no environment | 164 | 435 | 237 | 168 | - | - |
-| macOS sandbox | 163 | 421 | 282 | 161 | - | - |
-| Linux arm64 | 236 | 427 | 318 | 31 | 215 | 483 |
-| Linux x86_64 (Rosetta) | 318 | 436 | 258 | 1313 | 286 | 609 |
-| Windows x86_64 (Wine and Rosetta) | 296 | 456 | 211 | 7098 | 363 | 837 |
+| this Mac, no environment | 117 | 246 | 232 | 99 | - | - |
+| macOS sandbox | 115 | 246 | 160 | 99 | - | - |
+| Linux arm64 | 141 | 247 | 193 | 19 | 279 | 603 |
+| Linux x86_64 (Rosetta) | 194 | 248 | 193 | 774 | 285 | 649 |
+| Windows x86_64 (Wine and Rosetta) | 213 | 254 | 232 | 4250 | 362 | 857 |
+| Windows, 32-bit (Wine and QEMU) | 1072 | 819 | 272 | 8050 | 376 | 858 |
 
 `allocate` creates 1.5 million small objects. `compute` multiplies matrices and hashes. `disk` writes 200 MB, waits until it is stored, and reads it back. `spawn` starts 50 processes one after the other.
 
-Calculations run at nearly full speed everywhere. Creating many objects takes 1.4 to 1.9 times as long as on the Mac itself. Starting processes is slow under Rosetta and very slow under Wine, so test suites that start many small programs take longest there.
+Calculations of 64-bit programs run at nearly full speed everywhere. Creating many objects takes them 1.2 to 1.8 times as long as on the Mac itself. In 32-bit programs, calculations take 3 times and creating objects 5 times as long as in 64-bit ones. Starting processes is slow under Rosetta and very slow under Wine, so test suites that start many small programs take longest there.
 
 ## Size of images
 
-In MB, stored once and shared by all environments that use them: Alpine 16 · Debian 113 · Debian for x86_64 92 · Python 166 · Node 292 · Go 314 · Windows, with Wine 1058.
+In MB, stored once and shared by all environments that use them: Alpine 16 · Debian 113 · Debian for x86_64 92 · Python 166 · Node 292 · Go 314 · Windows, with Wine 1687.
 
 ## What it costs an agent
 

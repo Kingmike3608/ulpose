@@ -15,8 +15,8 @@ apk add --no-progress -q patchelf squashfs-tools
 # Tools image: a self-contained Alpine userland that runs inside any distribution under /.ulpose.
 T=/tools; mkdir -p $T/bin $T/bb $T/lib $T/etc /agent/etc/apk
 cp -a /etc/apk/keys /etc/apk/repositories /agent/etc/apk/
-apk add --no-progress -q --root /agent --initdb busybox-static dropbear socat tar e2fsprogs e2fsprogs-extra
-cp /agent/bin/busybox.static $T/bin/busybox
+apk add --no-progress -q --root /agent --initdb busybox-static dropbear socat tar e2fsprogs e2fsprogs-extra qemu-i386
+cp /agent/bin/busybox.static $T/bin/busybox; cp /agent/usr/bin/qemu-i386 $T/bin/
 for a in $($T/bin/busybox --list); do ln -s ../bin/busybox $T/bb/$a; done
 cp -L /agent/lib/ld-musl-*.so.1 $T/lib/
 LD=$(basename $T/lib/ld-musl-*)
@@ -28,7 +28,7 @@ for b in dropbear dropbearkey socat tar mke2fs resize2fs; do
   patchelf --set-interpreter /.ulpose/lib/$LD --set-rpath /.ulpose/lib $T/bin/$b
 done
 # Fail here, not at the first boot, if a bundled program is missing a library.
-$T/bin/tar --version >/dev/null; $T/bin/mke2fs -V 2>/dev/null; $T/bin/socat -V >/dev/null; $T/bin/dropbear -V 2>/dev/null
+$T/bin/tar --version >/dev/null; $T/bin/mke2fs -V 2>/dev/null; $T/bin/socat -V >/dev/null; $T/bin/dropbear -V 2>/dev/null; $T/bin/qemu-i386 --version >/dev/null
 cp /out/guest/boot /out/guest/off /out/guest/dhcp /out/guest/mkimage $T/; chmod 755 $T/dhcp
 cp /out/id.pub $T/etc/authorized_keys; chmod 700 $T/etc; chmod 600 $T/etc/authorized_keys
 $T/bin/dropbearkey -t ed25519 -f $T/etc/hostkey >/dev/null

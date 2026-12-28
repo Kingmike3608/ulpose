@@ -266,11 +266,12 @@ class Windows(Case):
     options = {"os": "windows"}
 
     @staticmethod
-    def program(code):
-        """A minimal 64-bit Windows program that consists of the given machine code."""
+    def program(code, bits=64):
+        """A minimal Windows program that consists of the given machine code."""
+        machine, header, flags, magic, base, size = {64: (0x8664, 240, 0x22, 0x20B, 0x140000000, "Q"), 32: (0x14C, 224, 0x102, 0x10B, 0x400000 << 32, "I")}[bits]
         head = b"MZ".ljust(60, b"\0") + struct.pack("<I", 64)
-        coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
-        optional = struct.pack("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", 0x20B, 14, 0, 512, 0, 0, 4096, 4096, 0x140000000, 4096, 512, 6, 0, 0, 0, 6, 0,
+        coff = b"PE\0\0" + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, header, flags)
+        optional = struct.pack(f"<HBBIIIIIQIIHHHHHHIIIIHH4{size}II", magic, 14, 0, 512, 0, 0, 4096, 4096, base, 4096, 512, 6, 0, 0, 0, 6, 0,
                                0, 8192, 512, 0, 3, 0x8100, 1 << 20, 4096, 1 << 20, 4096, 0, 16) + bytes(128)
         section = b".text\0\0\0" + struct.pack("<IIIIIIHHI", len(code), 4096, 512, 512, 0, 0, 0, 0, 0x60000020)
         return (head + coff + optional + section).ljust(512, b"\0") + code.ljust(512, b"\0")
@@ -286,20 +287,29 @@ class Windows(Case):
             self.env.run("echo 日本")
 
     def test_programs_and_crashes(self):
-        (self.dir / "ok.exe").write_bytes(self.program(b"\xb8\x2a\0\0\0\xc3"))  # mov eax, 42; ret
-        (self.dir / "crash.exe").write_bytes(self.program(b"\x31\xc0\x8b\x00\xc3"))  # reads address 0
+        programs = {
+            "ok": (b"\xb8\x2a\0\0\0\xc3", 42),  # mov eax, 42; ret
+            "crash": (b"\x31\xc0\x8b\x00\xc3", 0xC0000005),  # reads address 0: an access violation, handled by Wine
+            "divide": (b"\x31\xd2\x31\xc9\xf7\xf1\xc3", 0xC0000094),  # by zero
+        }
+        for name, (code, _) in programs.items():
+            for bits in (64, 32):
+                (self.dir / f"{name}{bits}.exe").write_bytes(self.program(code, bits))
         self.env.push(self.dir)
-        self.assertEqual(self.env.run("ok.exe")["exit_code"], 42)
-        r = self.env.run("crash.exe")
-        self.assertEqual(r["exit_code"], 0xC0000005, r["output"])  # an access violation, handled by Wine
-        self.assertIn("page fault", r["output"])
-        self.assertNotIn("rosetta error", r["output"])
+        for name, (_, expected) in programs.items():
+            for bits in (64, 32):
+                with self.subTest(name, bits=bits):
+                    r = self.env.run(f"{name}{bits}.exe")
+                    self.assertEqual(r["exit_code"], expected, r["output"])
+                    self.assertEqual("page fault" in r["output"], name == "crash", r["output"])
+                    self.assertNotIn("rosetta error", r["output"])
         (self.dir / "low-byte-zero.exe").write_bytes(self.program(b"\xb8\x00\x01\0\0\xc3"))  # exit code 256 is a failure too
         self.env.push(self.dir)
         self.assertEqual(self.env.run("low-byte-zero.exe")["exit_code"], 256)
         self.assertNotEqual(self.env.call("low-byte-zero.exe"), 0)
 
     def test_graphics(self):
+        self.assertTrue(self.env.run("notepad", timeout=3)["timed_out"])  # no display yet: windows work anyway, as silent installers need
         blank = self.env.screenshot()
         self.env.spawn("notepad")
         end = time.time() + 20

@@ -11,9 +11,9 @@ Everything here was built and tested on one machine: a MacBook Air with an M3, 8
 | Host | Target | How | Status |
 |---|---|---|---|
 | Mac, Apple silicon | Linux arm64 | microVM | Works |
-| | Linux x86_64 | microVM, programs translated by Rosetta | Works |
-| | Windows x86_64 | Wine in the Linux x86_64 microVM | Works for 64-bit programs. Not real Windows |
-| | macOS arm64 | sandboxed processes on the Mac itself | Works. Not a clean installation |
+| | Linux x86_64 | microVM, programs translated by Rosetta | Works, [with exceptions](#x86-programs) |
+| | Windows x86_64 | Wine in the Linux x86_64 microVM | Works, also for 32-bit programs. Not real Windows |
+| | macOS arm64 | sandboxed processes on the Mac itself | Works, [with exceptions](#macos). Not a clean installation |
 | | macOS x86_64 | the same, translated by Rosetta | Works |
 | | Windows, real | virtual machine | Not built: needs a licence, 64 GB of disk and 4 GB of memory |
 | | macOS, clean | virtual machine | Not built: needs about 40 GB of disk |
@@ -43,7 +43,7 @@ flowchart TB
     microvm --> helper["ulpose-vmm<br/>Swift, one process per VM"]
     helper --> vz["Virtualization.framework"]
     vz --> guest["Linux kernel and guest scripts<br/>guest/"]
-    guest -. "x86_64 only" .-> rosetta["Rosetta"] -.-> wine["Wine, for Windows"]
+    guest -. "x86_64 only" .-> rosetta["Rosetta<br/>QEMU for 32-bit code"] -.-> wine["Wine, for Windows"]
 ```
 
 - **Selection engine.** `host.routes()` lists every way to run a target on this machine, lightest first, each with what is missing or what the result does not prove. `host.select()` takes the first that is ready.
@@ -89,16 +89,33 @@ Tried and rejected, because each made ordinary work too slow or unreliable. Time
 Windows programs run under Wine 10 in the x86_64 Linux VM, and Rosetta translates both. That needs no Windows licence, but it tests Wine, not Windows. Every result says so, and `--real` refuses it.
 
 - **Rosetta aborts on an instruction that Wine uses** to reload two segment registers after a signal. That killed every program that catches an access violation or pauses a thread, such as anything written in Go. The setup script replaces those four bytes with a no-op of the same length in the local copy. 64-bit code does not use these registers.
-- **32-bit programs cannot run,** because Rosetta does not translate 32-bit code.
+- **32-bit programs use Wine's 32-bit build,** which QEMU runs in processes of their own. Many installers are 32-bit programs, even for 64-bit software. This adds 630 MB to the image.
+- **QEMU before version 11.2 [does not say what kind of crash happened](https://bugs.launchpad.net/bugs/1913913),** and Wine then reports most crashes of 32-bit programs as an illegal instruction. The setup script changes a few bytes of Wine's 32-bit build, so that it uses the error code instead. One case stays wrong: a real illegal instruction shows as an access violation.
 - **Wine starts without its USB, input device and Bluetooth drivers,** and starts the event log and plug-and-play services only when a program asks. In a fresh environment that took 405 MB instead of 491 MB.
+- **Programs can open windows even without a virtual display,** as silent installers do. Nobody sees those windows, so a program that waits for a click runs until its time is up. `ulpose screenshot` starts a display and ends running programs. Start the program again to see its windows.
 - Commands go through a batch file, since Wine passes quotes to `cmd` in a way that `cmd` misreads. Characters outside code page 437 are refused in commands. They work in files.
 - Exit codes keep all 32 bits, so a crash shows as `3221225477` (`0xC0000005`), as on Windows.
+- **Tests can fail over smaller differences from Windows.** The creation date of a file is the date of its last change. Windows' own programs carry no signature. `curl` and `tar` are missing.
 
-Go, Python and hand-written test programs ran correctly. Drivers, installers that need services, .NET and Visual Studio were not tried.
+Go and hand-written test programs ran correctly, both 64-bit and 32-bit, and so did Python and a 32-bit installer made with Inno Setup. Drivers, installers that need services, .NET and Visual Studio were not tried.
+
+## x86 programs
+
+On an arm64 Mac, Rosetta translates x86_64 programs, for Linux and for Wine. It runs no 32-bit code, so QEMU runs 32-bit programs, at [about a third of the speed](BENCHMARKS.md#speed-of-programs). The kernel stays arm64. Two things therefore fail that work on an x86_64 machine. Both work in an arm64 environment.
+
+- **Newer system calls.** The Rosetta in macOS 15.5 answers `openat2`, `clone3`, `pidfd_open`, `close_range`, `io_uring_setup`, `landlock_create_ruleset` and some more with "Function not implemented". Many programs then use older ones. Bubblewrap 0.12 does not, so sandboxes made with it do not start.
+- **The path of another program.** `/proc/PID/exe` leads to Rosetta or QEMU, not to the program. A program that asks for its own path gets the right one.
 
 ## macOS
 
 Processes run on your own Mac in Apple's sandbox. They can write only inside the environment, and cannot read your home folder, other drives or temporary files, apart from command line tools in your `PATH`. This is quick, but it is your macOS version with your tools installed, so it cannot show what is missing on a clean Mac.
+
+What cannot work there, although it works on your Mac:
+
+- **Programs with windows.** There is no screen for them.
+- **Programs that get administrator rights,** such as `ps`, `top`, `crontab` and `sudo`. macOS does not let a sandboxed process start them.
+- **A sandbox inside the sandbox,** for example with `sandbox-exec`.
+- **Disk images.** `hdiutil create` and `hdiutil attach` need system services that also control your real drives. `hdiutil makehybrid` works.
 
 ## Technologies considered
 
@@ -113,7 +130,7 @@ Processes run on your own Mac in Apple's sandbox. They can write only inside the
 | Namespaces, cgroups | Control groups are used for every command. Namespaces come with the containers |
 | Snapshots, copy-on-write | Used everywhere, as APFS clones |
 | Firecracker | Not used. It [needs Linux with KVM](https://github.com/firecracker-microvm/firecracker), so it cannot run on macOS. It would be the natural stronger option for Linux hosts |
-| QEMU, KVM | Not built. The way to other CPU types and to Windows VMs on Linux hosts. On an M3 or later, `--nested` offers KVM inside an environment |
+| QEMU, KVM | QEMU runs 32-bit x86 programs on a Mac, a single file of 3.6 MB. As a virtual machine it is not built: that is the way to other CPU types and to Windows VMs on Linux hosts. On an M3 or later, `--nested` offers KVM inside an environment |
 | WSL2, Hyper-V | Not built. They need a Windows machine to develop and test on |
 | Darling | Not used. It runs [many console programs but has only basic support for graphical ones](https://en.wikipedia.org/wiki/Darling_(software)), so passing there would say little about macOS |
 | Apple's `container` tool | The same idea, one VM per container. It is made for macOS 26, and this Mac has 15.5 |
@@ -144,7 +161,7 @@ Treat every environment as hostile. What that is worth depends on the backend.
 
 ## Licences
 
-- ULPOSE contains no third-party code. On first use it downloads Alpine Linux, the images you ask for, and Debian's Wine packages, each under its own licence. The change to Wine is made on your machine.
+- ULPOSE contains no third-party code. On first use it downloads Alpine Linux, the images you ask for, and Debian's Wine packages, each under its own licence. The changes to Wine are made on your machine.
 - Windows is not included, and Wine needs no Windows licence. A real Windows VM would need one.
 - Apple's licence for macOS allows [up to two extra copies in virtual machines](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf) on a Mac you own or control, for purposes that include development and testing. A macOS VM backend would have to respect that limit.
 

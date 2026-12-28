@@ -36,24 +36,33 @@ GUI_PACKAGES = "xvfb xdotool scrot"
 TEMPLATES = {  # images made by running a setup script on top of another image
     # Wine reloads %ds and %es (8e d8 8e c0) whenever it leaves a signal handler. 64-bit code ignores both, but Rosetta
     # aborts on the load, which would kill every program that catches an access violation or pauses a thread, as garbage
-    # collectors do. A no-op of the same length replaces it. Rosetta cannot run 32-bit code at all, so those files go too.
+    # collectors do. A no-op of the same length replaces it. Rosetta cannot run 32-bit code at all. So 32-bit programs get
+    # Wine's 32-bit build, whose processes run in QEMU, and the files that run them inside 64-bit processes go.
+    # QEMU before 11.2 gives every crash the number -1 (bugs.launchpad.net/bugs/1913913), which Wine takes for an illegal
+    # instruction. The second patch gets the number from the error code: 14, a page fault, if bit 2 is set, otherwise 13.
+    # It also takes every arithmetic error for a division by zero, the only one that QEMU raises.
+    # shortcut: illegal instructions show as access violations, drop the patch when Alpine has QEMU 11.2
     "wine": {"base": "debian:trixie-slim", "arch": "x86_64", "setup": rf"""
 set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq; apt-get install -y -qq --no-install-recommends wine wine64 xauth fonts-liberation ca-certificates binutils {GUI_PACKAGES} >/dev/null
+export DEBIAN_FRONTEND=noninteractive WINELOADER=/usr/lib/wine/wine64; wine32=
+if [ -e /run/rosetta ]; then dpkg --add-architecture i386; wine32=wine32:i386; fi
+apt-get update -qq; apt-get install -y -qq --no-install-recommends wine wine64 $wine32 xauth fonts-liberation ca-certificates binutils {GUI_PACKAGES} >/dev/null
 cd /usr/lib/x86_64-linux-gnu/wine
 if [ -e /run/rosetta ]; then
   rm -rf i386-windows
   LC_ALL=C sed -i 's/\x8e\xd8\x8e\xc0/\x0f\x1f\x40\x00/g' x86_64-unix/ntdll.so
+  perl -0777 -pi -e 's/\x8b([\x40-\x47])\x44\x83\xf8\x13\x77.(\x8b.{{6}}\x01.\xff.)\x8d\x76\x00/\x8b$1\x48\xc1\xe8\x02\x83\xe0\x01\x04\x0d$2/s;
+    s/\x8b[\x40-\x47]\x44(?=\x83\xf8\x10)/\x6a\x00\x58/' ../../i386-linux-gnu/wine/i386-unix/ntdll.so
 fi
-find . -path '*-windows/*' -name '*.*' ! -name '*.tlb' ! -name '*.msstyles' -exec strip --strip-debug {{}} + 2>/dev/null || true
+find /usr/lib/*/wine -path '*-windows/*' -name '*.*' ! -name '*.tlb' ! -name '*.msstyles' -exec strip --strip-debug {{}} + 2>/dev/null || true
 apt-get purge -y -qq --autoremove binutils >/dev/null; rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 wineboot -i; wineserver -w
 # Drivers for hardware that no environment has, and services that programs can still start: together 80 MB.
 rm -f x86_64-*/wine{{bus,usb,bth}}.* /root/.wine/drive_c/windows/system32/drivers/wine{{bus,usb,bth}}.sys
-for s in PlugPlay Eventlog; do wine reg add 'HKLM\System\CurrentControlSet\Services\'$s /v Start /t REG_DWORD /d 3 /f; done
-wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f  # a crash must not wait for a click
-wine cmd /c ver 2>&1 | tee /tmp/ver; wineserver -k || true
+for s in PlugPlay Eventlog; do $WINELOADER reg add 'HKLM\System\CurrentControlSet\Services\'$s /v Start /t REG_DWORD /d 3 /f; done
+$WINELOADER reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f  # a crash must not wait for a click
+$WINELOADER reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d x11,null /f  # without a display, windows are invisible instead of an error
+$WINELOADER cmd /c ver 2>&1 | tee /tmp/ver; wineserver -k || true
 grep -q Windows /tmp/ver; ! grep 'rosetta error' /tmp/ver"""},
 }
 WINE_ENV = {"WINEDEBUG": "-all", "WINELOADER": "/usr/lib/wine/wine64", "WINEPREFIX": "/root/.wine", "XDG_RUNTIME_DIR": "/run", "LC_ALL": "C.UTF-8"}
@@ -220,7 +229,7 @@ class Env:
             # the command that started it. It has to begin after the display, or its windows never appear there.
             lines.append(f"""{WINE_EXPORT}
 [ -e /run/wine ] || {{ {self._prologue('wine')}
-wineserver -p; wine cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""")
+wineserver -p; $WINELOADER cmd /c rem; touch /run/wine; }} >/dev/null 2>&1 </dev/null""")
             # A batch file, because Wine escapes quotes inside arguments in a way that cmd does not understand.
             # It also saves the full exit code: Linux keeps only the low 8 bits, which would turn a failure like 0x100 into 0.
             batch, saved = f"{self.scratch}/{run_id}.bat", f"{self.scratch}/{run_id}.rc"
