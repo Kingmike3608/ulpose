@@ -171,6 +171,7 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
     var sock: VZVirtioSocketDevice { vm.socketDevices[0] as! VZVirtioSocketDevice }
 
     func connectGuest(_ client: Int32, port: UInt32 = 22, until deadline: Date = Date() + 30) {
+        idleSince = Date()  // a slow start is not idle time: this runs again and again until the guest answers
         guard vm.state == .running else {
             if Date() > deadline { close(client); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.005) { self.connectGuest(client, port: port, until: deadline) }

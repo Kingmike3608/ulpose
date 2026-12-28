@@ -216,6 +216,14 @@ class Lifecycle(Case):
         collect_garbage()
         self.assertEqual((temporary.dir.exists(), env.dir.exists()), (False, True))
 
+    def test_a_slow_start_does_not_count_as_idle(self):
+        env = self.new(**ALPINE, idle=2)  # stops after one second without use
+        config = json.loads((env.dir / "vm.json").read_text())
+        init = (images.PKG / "guest/init").read_bytes().replace(b"\nmount", b"\nsleep 3\nmount", 1)
+        (env.dir / "initrd").write_bytes(Path(config["initrd"]).read_bytes() + images.cpio([("init", 0o100755, init)]))
+        (env.dir / "vm.json").write_text(json.dumps({**config, "initrd": str(env.dir / "initrd")}))
+        self.assertEqual(self.out("echo started", env), "started")
+
     def test_no_network(self):
         env = self.new(**ALPINE, net=False)
         self.assertEqual(self.out("ls /sys/class/net", env), "lo")
